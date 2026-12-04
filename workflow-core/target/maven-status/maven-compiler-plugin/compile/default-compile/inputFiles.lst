@@ -5,6 +5,11 @@
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/exception/WorkflowParseException.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/ExecutionPlan.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/ExecutionPlanner.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/TaskContext.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/TaskHandler.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/TaskResult.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/WorkflowExecutionResult.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/execution/WorkflowExecutor.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/model/TaskDefinition.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/model/WorkflowDefinition.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/main/java/com/workflow/core/parser/WorkflowParser.java

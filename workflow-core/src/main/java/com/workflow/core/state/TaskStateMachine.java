@@ -1,78 +1,48 @@
 package com.workflow.core.state;
 
 import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
 public class TaskStateMachine {
 
-    private static final Map<TaskStatus, Set<TaskStatus>> ALLOWED_TRANSITIONS;
+    private final Map<TaskStatus, Set<TaskStatus>> transitions;
 
-    static {
-        Map<TaskStatus, Set<TaskStatus>> transitions =
+    public TaskStateMachine() {
+        Map<TaskStatus, Set<TaskStatus>> map =
                 new EnumMap<>(TaskStatus.class);
 
-        transitions.put(
-                TaskStatus.PENDING,
-                EnumSet.of(TaskStatus.READY)
-        );
+        map.put(TaskStatus.PENDING,
+                Set.of(TaskStatus.READY, TaskStatus.BLOCKED));
 
-        transitions.put(
-                TaskStatus.READY,
-                EnumSet.of(TaskStatus.RUNNING)
-        );
-
-        transitions.put(
+        map.put(TaskStatus.READY,
+        Set.of(
                 TaskStatus.RUNNING,
-                EnumSet.of(TaskStatus.COMPLETED, TaskStatus.FAILED)
-        );
-
-        transitions.put(
-                TaskStatus.COMPLETED,
-                EnumSet.noneOf(TaskStatus.class)
-        );
-
-        transitions.put(
                 TaskStatus.FAILED,
-                EnumSet.noneOf(TaskStatus.class)
-        );
+                TaskStatus.BLOCKED
+        ));
 
-        ALLOWED_TRANSITIONS = Map.copyOf(transitions);
+        map.put(TaskStatus.RUNNING,
+                Set.of(TaskStatus.COMPLETED, TaskStatus.FAILED));
+
+        map.put(TaskStatus.COMPLETED, Set.of());
+        map.put(TaskStatus.FAILED, Set.of());
+        map.put(TaskStatus.BLOCKED, Set.of());
+
+        this.transitions = Map.copyOf(map);
     }
 
-    public TaskStatus transition(
-            TaskStatus current,
-            TaskStatus next
-    ) {
+    public boolean canTransition(TaskStatus current, TaskStatus next) {
+        return transitions.get(current).contains(next);
+    }
 
-        Objects.requireNonNull(current, "Current status cannot be null");
-        Objects.requireNonNull(next, "Next status cannot be null");
-
-        Set<TaskStatus> allowed =
-                ALLOWED_TRANSITIONS.get(current);
-
-        if (!allowed.contains(next)) {
+    public TaskStatus transition(TaskStatus current, TaskStatus next) {
+        if (!canTransition(current, next)) {
             throw new IllegalStateException(
-                    "Invalid task transition: "
-                            + current + " -> " + next
+                    "Invalid task transition: " + current + " -> " + next
             );
         }
 
         return next;
-    }
-
-    public boolean canTransition(
-            TaskStatus current,
-            TaskStatus next
-    ) {
-
-        Objects.requireNonNull(current);
-        Objects.requireNonNull(next);
-
-        return ALLOWED_TRANSITIONS
-                .get(current)
-                .contains(next);
     }
 }
