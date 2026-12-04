@@ -1,0 +1,6 @@
+com/workflow/core/dag/DAGValidatorTest.class
+com/workflow/core/state/TaskStateMachineTest.class
+com/workflow/core/dag/TopologicalSorterTest.class
+com/workflow/core/state/TaskExecutionTest.class
+com/workflow/core/execution/ExecutionPlannerTest.class
+com/workflow/core/parser/WorkflowParserTest.class
