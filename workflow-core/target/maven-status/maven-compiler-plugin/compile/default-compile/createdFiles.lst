@@ -1,8 +1,10 @@
 com/workflow/core/dag/TopologicalSorter.class
 com/workflow/core/execution/ExecutionPlanner.class
 com/workflow/core/state/TaskStateMachine.class
+com/workflow/core/execution/TaskExecutionRecord.class
 com/workflow/core/dag/DAG.class
 com/workflow/core/execution/WorkflowExecutor$TaskOutcome.class
+com/workflow/core/execution/WorkflowStatus.class
 com/workflow/core/execution/ExecutionPlan.class
 com/workflow/core/exception/InvalidWorkflowException.class
 com/workflow/core/state/TaskStatus.class
@@ -15,5 +17,6 @@ com/workflow/core/execution/TaskHandler.class
 com/workflow/core/model/TaskDefinition.class
 com/workflow/core/state/TaskExecution.class
 com/workflow/core/model/WorkflowDefinition.class
+com/workflow/core/execution/WorkflowStateMachine.class
 com/workflow/core/execution/TaskResult.class
 com/workflow/core/execution/WorkflowExecutionResult.class

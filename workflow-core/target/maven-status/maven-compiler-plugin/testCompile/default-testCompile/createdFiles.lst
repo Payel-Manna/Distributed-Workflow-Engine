@@ -1,3 +1,4 @@
+com/workflow/core/execution/WorkflowLifecycleTest.class
 com/workflow/core/dag/TopologicalSorterTest.class
 com/workflow/core/execution/WorkflowExecutorTest.class
 com/workflow/core/parser/WorkflowParserTest.class

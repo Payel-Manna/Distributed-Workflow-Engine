@@ -2,43 +2,59 @@ package com.workflow.core.execution;
 
 import com.workflow.core.state.TaskStatus;
 
+import java.time.Instant;
 import java.util.Map;
 
 public record WorkflowExecutionResult(
         String workflowId,
+        WorkflowStatus status,
         Map<String, TaskStatus> taskStatuses,
         Map<String, String> failures,
-        Map<String, TaskResult> taskResults
+        Map<String, TaskResult> taskResults,
+        Map<String, TaskExecutionRecord> taskExecutions,
+        Instant startedAt,
+        Instant completedAt,
+        int maxObservedConcurrency
 ) {
 
     public WorkflowExecutionResult {
         taskStatuses = Map.copyOf(taskStatuses);
         failures = Map.copyOf(failures);
         taskResults = Map.copyOf(taskResults);
+        taskExecutions = Map.copyOf(taskExecutions);
     }
 
     public boolean isSuccessful() {
-        return failures.isEmpty()
+        return status == WorkflowStatus.COMPLETED
+                && failures.isEmpty()
                 && taskStatuses.values().stream()
-                .allMatch(status -> status == TaskStatus.COMPLETED);
+                .allMatch(taskStatus ->
+                        taskStatus == TaskStatus.COMPLETED);
     }
 
     public long completedTasks() {
         return taskStatuses.values().stream()
-                .filter(status -> status == TaskStatus.COMPLETED)
+                .filter(s -> s == TaskStatus.COMPLETED)
                 .count();
     }
 
     public long failedTasks() {
         return taskStatuses.values().stream()
-                .filter(status -> status == TaskStatus.FAILED)
+                .filter(s -> s == TaskStatus.FAILED)
                 .count();
     }
 
     public long blockedTasks() {
         return taskStatuses.values().stream()
-                .filter(status -> status == TaskStatus.BLOCKED)
+                .filter(s -> s == TaskStatus.BLOCKED)
                 .count();
+    }
+
+    public long durationMillis() {
+        return java.time.Duration.between(
+                startedAt,
+                completedAt
+        ).toMillis();
     }
 
     public TaskResult getTaskResult(String taskId) {

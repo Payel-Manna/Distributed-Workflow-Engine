@@ -1,4 +1,4 @@
 -------------------------------------------------------------------------------
 Test set: com.workflow.core.state.TaskStateMachineTest
 -------------------------------------------------------------------------------
-Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.285 s -- in com.workflow.core.state.TaskStateMachineTest
+Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.242 s -- in com.workflow.core.state.TaskStateMachineTest

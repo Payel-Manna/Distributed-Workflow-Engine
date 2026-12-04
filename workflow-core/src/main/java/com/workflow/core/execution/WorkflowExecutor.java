@@ -4,30 +4,75 @@ import com.workflow.core.dag.DAG;
 import com.workflow.core.state.TaskStateMachine;
 import com.workflow.core.state.TaskStatus;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ExecutionException;
 
 public class WorkflowExecutor {
 
     private final ExecutorService executorService;
-    private final TaskStateMachine stateMachine;
+    private final TaskStateMachine taskStateMachine;
+    private final WorkflowStateMachine workflowStateMachine;
+    private final int maxConcurrentTasks;
 
     public WorkflowExecutor(
             ExecutorService executorService,
-            TaskStateMachine stateMachine
+            TaskStateMachine taskStateMachine
+    ) {
+        this(
+                executorService,
+                taskStateMachine,
+                new WorkflowStateMachine(),
+                Integer.MAX_VALUE
+        );
+    }
+
+    public WorkflowExecutor(
+            ExecutorService executorService,
+            TaskStateMachine taskStateMachine,
+            int maxConcurrentTasks
+    ) {
+        this(
+                executorService,
+                taskStateMachine,
+                new WorkflowStateMachine(),
+                maxConcurrentTasks
+        );
+    }
+
+    public WorkflowExecutor(
+            ExecutorService executorService,
+            TaskStateMachine taskStateMachine,
+            WorkflowStateMachine workflowStateMachine,
+            int maxConcurrentTasks
     ) {
         this.executorService = Objects.requireNonNull(executorService);
-        this.stateMachine = Objects.requireNonNull(stateMachine);
+        this.taskStateMachine = Objects.requireNonNull(taskStateMachine);
+        this.workflowStateMachine =
+                Objects.requireNonNull(workflowStateMachine);
+
+        if (maxConcurrentTasks < 1) {
+            throw new IllegalArgumentException(
+                    "maxConcurrentTasks must be at least 1"
+            );
+        }
+
+        this.maxConcurrentTasks = maxConcurrentTasks;
     }
 
     public WorkflowExecutionResult execute(
@@ -40,15 +85,26 @@ public class WorkflowExecutor {
         Objects.requireNonNull(dag);
         Objects.requireNonNull(handlers);
 
+        Instant workflowStartedAt = Instant.now();
+
+        WorkflowStatus workflowStatus =
+                workflowStateMachine.transition(
+                        WorkflowStatus.CREATED,
+                        WorkflowStatus.RUNNING
+                );
+
         Map<String, TaskStatus> statuses = new LinkedHashMap<>();
         Map<String, String> failures = new LinkedHashMap<>();
         Map<String, TaskResult> taskResults = new LinkedHashMap<>();
 
+        Map<String, Instant> taskStartedAt = new HashMap<>();
+        Map<String, Instant> taskCompletedAt = new HashMap<>();
+
         Map<String, Integer> remainingDependencies = new HashMap<>();
+
         Queue<String> readyQueue = new ArrayDeque<>();
 
-        // Initialize tasks and identify root tasks.
-        dag.getTasks().keySet().forEach(taskId -> {
+        for (String taskId : dag.getTasks().keySet()) {
             statuses.put(taskId, TaskStatus.PENDING);
 
             int dependencyCount =
@@ -59,7 +115,7 @@ public class WorkflowExecutor {
             if (dependencyCount == 0) {
                 statuses.put(
                         taskId,
-                        stateMachine.transition(
+                        taskStateMachine.transition(
                                 TaskStatus.PENDING,
                                 TaskStatus.READY
                         )
@@ -67,167 +123,189 @@ public class WorkflowExecutor {
 
                 readyQueue.add(taskId);
             }
-        });
+        }
 
         CompletionService<TaskOutcome> completionService =
                 new ExecutorCompletionService<>(executorService);
 
+        List<Future<TaskOutcome>> inFlight = new ArrayList<>();
+
+        AtomicInteger activeHandlers = new AtomicInteger();
+        AtomicInteger peakConcurrency = new AtomicInteger();
+
         int runningTasks = 0;
 
-        while (!readyQueue.isEmpty() || runningTasks > 0) {
+        try {
+            while (!readyQueue.isEmpty() || runningTasks > 0) {
 
-            // Submit all currently ready tasks.
-            while (!readyQueue.isEmpty()) {
-                String taskId = readyQueue.poll();
+                // Submit tasks only while under the configured limit.
+                while (!readyQueue.isEmpty()
+                        && runningTasks < maxConcurrentTasks) {
 
-                if (statuses.get(taskId) != TaskStatus.READY) {
-                    continue;
-                }
+                    String taskId = readyQueue.poll();
 
-                TaskHandler handler = handlers.get(taskId);
+                    if (statuses.get(taskId) != TaskStatus.READY) {
+                        continue;
+                    }
 
-                if (handler == null) {
+                    TaskHandler handler = handlers.get(taskId);
+
+                    if (handler == null) {
+                        statuses.put(
+                                taskId,
+                                taskStateMachine.transition(
+                                        TaskStatus.READY,
+                                        TaskStatus.FAILED
+                                )
+                        );
+
+                        failures.put(
+                                taskId,
+                                "No handler registered for task"
+                        );
+
+                        blockDescendants(
+                                taskId, dag, statuses, readyQueue
+                        );
+
+                        continue;
+                    }
+
+                    Map<String, TaskResult> dependencyResults =
+                            new LinkedHashMap<>();
+
+                    for (String dependencyId :
+                            dag.getDependencies(taskId)) {
+
+                        TaskResult dependencyResult =
+                                taskResults.get(dependencyId);
+
+                        if (dependencyResult == null) {
+                            throw new IllegalStateException(
+                                    "Missing output from dependency: "
+                                            + dependencyId
+                            );
+                        }
+
+                        dependencyResults.put(
+                                dependencyId,
+                                dependencyResult
+                        );
+                    }
+
+                    TaskContext context = new TaskContext(
+                            workflowId,
+                            taskId,
+                            dependencyResults
+                    );
+
                     statuses.put(
                             taskId,
-                            stateMachine.transition(
+                            taskStateMachine.transition(
                                     TaskStatus.READY,
-                                    TaskStatus.FAILED
+                                    TaskStatus.RUNNING
                             )
                     );
 
-                    failures.put(
-                            taskId,
-                            "No handler registered for task"
-                    );
+                    Instant startedAt = Instant.now();
+                    taskStartedAt.put(taskId, startedAt);
 
-                    blockDescendants(
-                            taskId,
-                            dag,
-                            statuses,
-                            readyQueue
-                    );
+                    Future<TaskOutcome> future =
+                            completionService.submit(() -> {
+                                int active =
+                                        activeHandlers.incrementAndGet();
 
+                                peakConcurrency.accumulateAndGet(
+                                        active,
+                                        Math::max
+                                );
+
+                                try {
+                                    TaskResult result =
+                                            Objects.requireNonNull(
+                                                    handler.execute(context),
+                                                    "Task handler returned null"
+                                            );
+
+                                    return new TaskOutcome(
+                                            taskId,
+                                            result,
+                                            null
+                                    );
+
+                                } catch (Throwable failure) {
+                                    return new TaskOutcome(
+                                            taskId,
+                                            null,
+                                            failure
+                                    );
+
+                                } finally {
+                                    activeHandlers.decrementAndGet();
+                                }
+                            });
+
+                    inFlight.add(future);
+                    runningTasks++;
+                }
+
+                if (runningTasks == 0) {
                     continue;
                 }
 
-                // Build context from completed direct dependencies.
-                Map<String, TaskResult> dependencyResults =
-                        new LinkedHashMap<>();
+                Future<TaskOutcome> completedFuture =
+                        completionService.take();
 
-                for (String dependencyId :
-                        dag.getDependencies(taskId)) {
-
-                    TaskResult dependencyResult =
-                            taskResults.get(dependencyId);
-
-                    if (dependencyResult == null) {
-                        throw new IllegalStateException(
-                                "Missing output from completed dependency: "
-                                        + dependencyId
-                        );
-                    }
-
-                    dependencyResults.put(
-                            dependencyId,
-                            dependencyResult
-                    );
-                }
-
-                TaskContext context = new TaskContext(
-                        workflowId,
-                        taskId,
-                        dependencyResults
-                );
-
-                statuses.put(
-                        taskId,
-                        stateMachine.transition(
-                                TaskStatus.READY,
-                                TaskStatus.RUNNING
-                        )
-                );
-
-                completionService.submit(() -> {
-                    try {
-                        TaskResult result = Objects.requireNonNull(
-                                handler.execute(context),
-                                "Task handler returned null"
-                        );
-
-                        return new TaskOutcome(taskId, result, null);
-
-                    } catch (Exception exception) {
-                        return new TaskOutcome(
-                                taskId,
-                                null,
-                                exception
-                        );
-                    }
-                });
-
-                runningTasks++;
-            }
-
-            // Wait for one task to finish.
-            if (runningTasks > 0) {
-                Future<TaskOutcome> future = completionService.take();
+                inFlight.remove(completedFuture);
 
                 TaskOutcome outcome;
-
                 try {
-                    outcome = future.get();
-                } catch (Exception exception) {
-                    throw new IllegalStateException(
-                            "Unexpected task execution failure",
-                            exception
-                    );
+                     outcome = completedFuture.get();
+                } catch (ExecutionException exception) {
+                throw new IllegalStateException(
+                "Task execution wrapper failed",
+                exception.getCause()
+                );
                 }
 
                 runningTasks--;
 
-                String completedTaskId = outcome.taskId();
+                String taskId = outcome.taskId();
+                Instant completedAt = Instant.now();
+
+                taskCompletedAt.put(taskId, completedAt);
 
                 if (outcome.failure() != null) {
-
                     statuses.put(
-                            completedTaskId,
-                            stateMachine.transition(
+                            taskId,
+                            taskStateMachine.transition(
                                     TaskStatus.RUNNING,
                                     TaskStatus.FAILED
                             )
                     );
 
                     failures.put(
-                            completedTaskId,
+                            taskId,
                             outcome.failure().toString()
                     );
 
                     blockDescendants(
-                            completedTaskId,
-                            dag,
-                            statuses,
-                            readyQueue
+                            taskId, dag, statuses, readyQueue
                     );
 
                 } else {
-
                     statuses.put(
-                            completedTaskId,
-                            stateMachine.transition(
+                            taskId,
+                            taskStateMachine.transition(
                                     TaskStatus.RUNNING,
                                     TaskStatus.COMPLETED
                             )
                     );
 
-                    // Save the output before releasing dependents.
-                    taskResults.put(
-                            completedTaskId,
-                            outcome.result()
-                    );
+                    taskResults.put(taskId, outcome.result());
 
-                    // Update dependency counts.
                     for (String dependent :
-                            dag.getDependents(completedTaskId)) {
+                            dag.getDependents(taskId)) {
 
                         if (statuses.get(dependent) != TaskStatus.PENDING) {
                             continue;
@@ -241,7 +319,7 @@ public class WorkflowExecutor {
                         if (remaining == 0) {
                             statuses.put(
                                     dependent,
-                                    stateMachine.transition(
+                                    taskStateMachine.transition(
                                             TaskStatus.PENDING,
                                             TaskStatus.READY
                                     )
@@ -252,13 +330,67 @@ public class WorkflowExecutor {
                     }
                 }
             }
+
+        } catch (InterruptedException exception) {
+            for (Future<TaskOutcome> future : inFlight) {
+                future.cancel(true);
+            }
+
+            Thread.currentThread().interrupt();
+            throw exception;
+        }
+
+        boolean failed = statuses.values().stream().anyMatch(
+                status -> status == TaskStatus.FAILED
+                        || status == TaskStatus.BLOCKED
+        );
+
+        workflowStatus = workflowStateMachine.transition(
+                workflowStatus,
+                failed ? WorkflowStatus.FAILED : WorkflowStatus.COMPLETED
+        );
+
+        Instant workflowCompletedAt = Instant.now();
+
+        Map<String, TaskExecutionRecord> taskExecutions =
+                new LinkedHashMap<>();
+
+        for (Map.Entry<String, TaskStatus> entry :
+                statuses.entrySet()) {
+
+            String taskId = entry.getKey();
+
+            Instant startedAt = taskStartedAt.get(taskId);
+            Instant completedAt = taskCompletedAt.get(taskId);
+
+            long duration = startedAt == null || completedAt == null
+                    ? 0
+                    : Duration.between(startedAt, completedAt).toMillis();
+
+            taskExecutions.put(
+                    taskId,
+                    new TaskExecutionRecord(
+                            taskId,
+                            entry.getValue(),
+                            startedAt,
+                            completedAt,
+                            duration,
+                            taskResults.get(taskId),
+                            failures.get(taskId)
+                    )
+            );
         }
 
         return new WorkflowExecutionResult(
                 workflowId,
+                workflowStatus,
                 statuses,
                 failures,
-                taskResults
+                taskResults,
+                taskExecutions,
+                workflowStartedAt,
+                workflowCompletedAt,
+                peakConcurrency.get()
         );
     }
 
@@ -272,26 +404,24 @@ public class WorkflowExecutor {
                 dag.getDependents(failedTaskId)
         );
 
-        List<String> visited = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
 
         while (!queue.isEmpty()) {
             String taskId = queue.poll();
 
-            if (visited.contains(taskId)) {
+            if (!visited.add(taskId)) {
                 continue;
             }
 
-            visited.add(taskId);
+            TaskStatus current = statuses.get(taskId);
 
-            TaskStatus currentStatus = statuses.get(taskId);
-
-            if (currentStatus == TaskStatus.PENDING
-                    || currentStatus == TaskStatus.READY) {
+            if (current == TaskStatus.PENDING
+                    || current == TaskStatus.READY) {
 
                 statuses.put(
                         taskId,
-                        stateMachine.transition(
-                                currentStatus,
+                        taskStateMachine.transition(
+                                current,
                                 TaskStatus.BLOCKED
                         )
                 );
@@ -304,7 +434,7 @@ public class WorkflowExecutor {
     private record TaskOutcome(
             String taskId,
             TaskResult result,
-            Exception failure
+            Throwable failure
     ) {
     }
 }
