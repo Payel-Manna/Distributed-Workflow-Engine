@@ -3,6 +3,8 @@
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/execution/ExecutionPlannerTest.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/execution/WorkflowExecutorTest.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/execution/WorkflowLifecycleTest.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/model/RetryPolicyTest.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/parser/WorkflowParserTest.java
+/home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/state/TaskAttemptTest.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/state/TaskExecutionTest.java
 /home/payel-manna/Desktop/distributed-workflow-engine/workflow-core/src/test/java/com/workflow/core/state/TaskStateMachineTest.java

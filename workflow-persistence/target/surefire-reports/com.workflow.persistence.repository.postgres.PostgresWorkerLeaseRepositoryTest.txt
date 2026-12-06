@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.workflow.persistence.repository.postgres.PostgresWorkerLeaseRepositoryTest
+-------------------------------------------------------------------------------
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.844 s -- in com.workflow.persistence.repository.postgres.PostgresWorkerLeaseRepositoryTest

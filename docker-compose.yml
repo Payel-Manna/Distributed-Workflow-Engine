@@ -1,0 +1,26 @@
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: workflow-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: workflow_engine
+      POSTGRES_USER: workflow_user
+      POSTGRES_PASSWORD: workflow_password
+
+    ports:
+      - "5433:5432"
+
+    volumes:
+      - workflow_postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U workflow_user -d workflow_engine"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  workflow_postgres_data:

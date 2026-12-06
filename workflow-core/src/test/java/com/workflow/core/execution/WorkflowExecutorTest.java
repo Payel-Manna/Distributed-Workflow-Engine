@@ -6,6 +6,7 @@ import com.workflow.core.model.TaskDefinition;
 import com.workflow.core.model.WorkflowDefinition;
 import com.workflow.core.state.TaskStateMachine;
 import com.workflow.core.state.TaskStatus;
+import com.workflow.core.model.RetryPolicy;
 
 import org.junit.jupiter.api.Test;
 
@@ -342,4 +343,170 @@ class WorkflowExecutorTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+void shouldRetryFailedTaskAndEventuallySucceed()
+        throws InterruptedException {
+
+    DAG dag = createDag(
+            new TaskDefinition(
+                    "A",
+                    List.of(),
+                    RetryPolicy.exponentialBackoff(
+                            3, 0, 2.0, 0
+                    )
+            )
+    );
+
+    AtomicInteger attempts = new AtomicInteger();
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+
+    try {
+        WorkflowExecutionResult result =
+                createExecutor(pool).execute(
+                        "test-workflow",
+                        dag,
+                        Map.of("A", context -> {
+                            int attempt = attempts.incrementAndGet();
+
+                            if (attempt < 3) {
+                                throw new RuntimeException(
+                                        "Temporary failure"
+                                );
+                            }
+
+                            return TaskResult.of(
+                                    Map.of("message", "success")
+                            );
+                        })
+                );
+
+        assertTrue(result.isSuccessful());
+        assertEquals(3, attempts.get());
+
+        assertEquals(
+                TaskStatus.COMPLETED,
+                result.taskStatuses().get("A")
+        );
+
+        assertEquals(
+                "success",
+                result.getTaskResult("A").get("message")
+        );
+
+    } finally {
+        pool.shutdownNow();
+    }
+}
+ @Test
+void shouldFailAfterExhaustingRetryAttempts()
+        throws InterruptedException {
+
+    DAG dag = createDag(
+            new TaskDefinition(
+                    "A",
+                    List.of(),
+                    RetryPolicy.exponentialBackoff(
+                            3, 0, 2.0, 0
+                    )
+            ),
+            new TaskDefinition("B", List.of("A"))
+    );
+
+    AtomicInteger attempts = new AtomicInteger();
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+
+    try {
+        WorkflowExecutionResult result =
+                createExecutor(pool).execute(
+                        "test-workflow",
+                        dag,
+                        Map.of(
+                                "A", context -> {
+                                    attempts.incrementAndGet();
+
+                                    throw new RuntimeException(
+                                            "Permanent failure"
+                                    );
+                                },
+                                "B", context -> {
+                                    fail("B must not execute");
+                                    return TaskResult.empty();
+                                }
+                        )
+                );
+
+        assertEquals(3, attempts.get());
+
+        assertEquals(
+                TaskStatus.FAILED,
+                result.taskStatuses().get("A")
+        );
+
+        assertEquals(
+                TaskStatus.BLOCKED,
+                result.taskStatuses().get("B")
+        );
+
+        assertFalse(result.isSuccessful());
+
+    } finally {
+        pool.shutdownNow();
+    }
+}
+@Test
+void shouldExecuteIndependentTaskWhileAnotherTaskWaitsForRetry()
+        throws InterruptedException {
+
+    DAG dag = createDag(
+            new TaskDefinition(
+                    "A",
+                    List.of(),
+                    RetryPolicy.exponentialBackoff(
+                            2, 300, 2.0, 300
+                    )
+            ),
+            new TaskDefinition("B", List.of())
+    );
+
+    AtomicInteger attempts = new AtomicInteger();
+    AtomicInteger independentTaskRuns = new AtomicInteger();
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+
+    try {
+        WorkflowExecutionResult result =
+                createExecutor(pool).execute(
+                        "test-workflow",
+                        dag,
+                        Map.of(
+                                "A", context -> {
+                                    int attempt = attempts.incrementAndGet();
+
+                                    if (attempt == 1) {
+                                        throw new RuntimeException(
+                                                "Temporary failure"
+                                        );
+                                    }
+
+                                    return TaskResult.empty();
+                                },
+                                "B", context -> {
+                                    independentTaskRuns.incrementAndGet();
+                                    return TaskResult.empty();
+                                }
+                        )
+                );
+
+        assertTrue(result.isSuccessful());
+        assertEquals(2, attempts.get());
+        assertEquals(1, independentTaskRuns.get());
+
+    } finally {
+        pool.shutdownNow();
+    }
+}
+
 }

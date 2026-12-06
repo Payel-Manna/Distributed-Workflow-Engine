@@ -1,0 +1,17 @@
+com/workflow/persistence/service/WorkflowPersistenceServiceTest.class
+com/workflow/persistence/repository/postgres/PostgresWorkerLeaseRepositoryTest.class
+com/workflow/persistence/repository/postgres/PostgresWorkerRepositoryTest.class
+com/workflow/persistence/service/WorkerLeaseServiceIntegrationTest.class
+com/workflow/persistence/repository/postgres/PostgresTaskExecutionRepositoryTest.class
+com/workflow/persistence/repository/postgres/PostgresWorkflowExecutionRepositoryTest.class
+com/workflow/persistence/repository/postgres/PostgresWorkerLeaseRepositoryTest$Fixture.class
+com/workflow/persistence/repository/postgres/PostgresTaskAttemptRepositoryTest.class
+com/workflow/persistence/service/WorkerLeaseExpirationMonitorIntegrationTest$Fixture.class
+com/workflow/persistence/mapper/TaskAttemptMapper.class
+com/workflow/persistence/service/WorkerLivenessMonitorIntegrationTest.class
+com/workflow/persistence/service/WorkerLeaseServiceIntegrationTest$Fixture.class
+com/workflow/persistence/repository/postgres/PostgresTaskDependencyRepositoryTest.class
+com/workflow/persistence/service/WorkerRegistryServiceIntegrationTest.class
+com/workflow/persistence/service/WorkerLeaseExpirationMonitorIntegrationTest.class
+com/workflow/persistence/service/WorkflowExecutionPersistenceIntegrationTest.class
+com/workflow/persistence/service/TaskAttemptPersistenceServiceTest.class

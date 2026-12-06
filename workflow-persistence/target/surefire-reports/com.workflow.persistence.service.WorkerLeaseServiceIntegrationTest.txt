@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.workflow.persistence.service.WorkerLeaseServiceIntegrationTest
+-------------------------------------------------------------------------------
+Tests run: 16, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.245 s -- in com.workflow.persistence.service.WorkerLeaseServiceIntegrationTest
