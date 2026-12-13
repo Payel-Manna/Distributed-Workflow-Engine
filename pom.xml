@@ -15,14 +15,14 @@
     <name>Distributed Workflow Orchestration Engine</name>
 
     <modules>
-        <module>workflow-core</module>
-        <module>workflow-api</module>
-        <module>workflow-worker</module>
-        <module>workflow-persistence</module>
-        <module>workflow-messaging</module>
-        <module>workflow-recovery</module>
-        <module>workflow-observability</module>
-    </modules>
+    <module>workflow-core</module>
+    <module>workflow-api</module>
+    <module>workflow-worker</module>
+    <module>workflow-observability</module>
+    <module>workflow-persistence</module>
+    <module>workflow-messaging</module>
+    <module>workflow-recovery</module>
+</modules>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>

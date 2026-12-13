@@ -16,6 +16,7 @@ import com.workflow.persistence.repository.WorkflowExecutionRepository;
 import com.workflow.persistence.repository.WorkerLeaseRepository;
 import com.workflow.persistence.serializer.WorkflowDefinitionSerializer;
 import com.workflow.worker.model.WorkerLease;
+import com.workflow.observability.WorkflowMetrics;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -24,6 +25,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public final class WorkerCrashRecoveryService {
 
@@ -36,25 +39,49 @@ public final class WorkerCrashRecoveryService {
     private final TaskAttemptRepository attemptRepository;
     private final WorkflowExecutionRepository workflowExecutionRepository;
     private final WorkflowDefinitionSerializer definitionSerializer;
-
+    private final WorkflowMetrics metrics;
+    
+    private static final Logger LOGGER =
+        Logger.getLogger(WorkerCrashRecoveryService.class.getName());
+        
+   public WorkerCrashRecoveryService(
+        DatabaseConnectionFactory connectionFactory,
+        WorkerLeaseRepository leaseRepository,
+        TaskExecutionRepository taskExecutionRepository,
+        TaskAttemptRepository attemptRepository,
+        WorkflowExecutionRepository workflowExecutionRepository,
+        WorkflowDefinitionSerializer definitionSerializer
+) {
+    this(
+            connectionFactory,
+            leaseRepository,
+            taskExecutionRepository,
+            attemptRepository,
+            workflowExecutionRepository,
+            definitionSerializer,
+            null
+    );
+}
     public WorkerCrashRecoveryService(
-            DatabaseConnectionFactory connectionFactory,
-            WorkerLeaseRepository leaseRepository,
-            TaskExecutionRepository taskExecutionRepository,
-            TaskAttemptRepository attemptRepository,
-            WorkflowExecutionRepository workflowExecutionRepository,
-            WorkflowDefinitionSerializer definitionSerializer
-    ) {
-        this.connectionFactory = Objects.requireNonNull(connectionFactory);
-        this.leaseRepository = Objects.requireNonNull(leaseRepository);
-        this.taskExecutionRepository =
-                Objects.requireNonNull(taskExecutionRepository);
-        this.attemptRepository = Objects.requireNonNull(attemptRepository);
-        this.workflowExecutionRepository =
-                Objects.requireNonNull(workflowExecutionRepository);
-        this.definitionSerializer =
-                Objects.requireNonNull(definitionSerializer);
-    }
+        DatabaseConnectionFactory connectionFactory,
+        WorkerLeaseRepository leaseRepository,
+        TaskExecutionRepository taskExecutionRepository,
+        TaskAttemptRepository attemptRepository,
+        WorkflowExecutionRepository workflowExecutionRepository,
+        WorkflowDefinitionSerializer definitionSerializer,
+        WorkflowMetrics metrics
+) {
+    this.connectionFactory = Objects.requireNonNull(connectionFactory);
+    this.leaseRepository = Objects.requireNonNull(leaseRepository);
+    this.taskExecutionRepository =
+            Objects.requireNonNull(taskExecutionRepository);
+    this.attemptRepository = Objects.requireNonNull(attemptRepository);
+    this.workflowExecutionRepository =
+            Objects.requireNonNull(workflowExecutionRepository);
+    this.definitionSerializer =
+            Objects.requireNonNull(definitionSerializer);
+    this.metrics = metrics;
+}
 
     /**
      * Recovers all leases that were expired at the supplied instant.
@@ -63,21 +90,41 @@ public final class WorkerCrashRecoveryService {
      * recovering one lease does not undo already committed recoveries.
      */
     public RecoverySummary recoverExpiredLeases(Instant now)
-            throws SQLException {
+        throws SQLException {
 
-        Objects.requireNonNull(now, "Recovery time cannot be null");
+    Objects.requireNonNull(now, "Recovery time cannot be null");
 
-        List<WorkerLeaseData> candidates =
-                leaseRepository.findExpiredActive(now);
+    List<WorkerLeaseData> candidates =
+            leaseRepository.findExpiredActive(now);
 
-        int recovered = 0;
-        int retried = 0;
-        int failed = 0;
-        int skipped = 0;
+    int recovered = 0;
+    int retried = 0;
+    int failed = 0;
+    int skipped = 0;
+    int recoveryErrors = 0;
 
-        for (WorkerLeaseData candidate : candidates) {
+    for (WorkerLeaseData candidate : candidates) {
 
+        try {
             RecoveryOutcome outcome = recoverOne(candidate, now);
+
+            if (metrics != null) {
+    switch (outcome) {
+        case RETRIED -> {
+            metrics.leaseExpired();
+            metrics.taskRetried();
+        }
+        case FAILED -> {
+            metrics.leaseExpired();
+            metrics.taskFailed();
+        }
+        case LEASE_ONLY -> metrics.leaseExpired();
+        case SKIPPED -> {
+            // No lease was recovered, so do not record an expiration.
+        }
+    }
+}
+
 
             switch (outcome) {
                 case RETRIED -> {
@@ -91,17 +138,28 @@ public final class WorkerCrashRecoveryService {
                 case LEASE_ONLY -> recovered++;
                 case SKIPPED -> skipped++;
             }
-        }
 
-        return new RecoverySummary(
-                candidates.size(),
-                recovered,
-                retried,
-                failed,
-                skipped
-        );
+        } catch (SQLException | RuntimeException exception) {
+
+            recoveryErrors++;
+
+            LOGGER.log(
+                    Level.SEVERE,
+                    "Failed to recover lease: " + candidate.id(),
+                    exception
+            );
+        }
     }
 
+    return new RecoverySummary(
+            candidates.size(),
+            recovered,
+            retried,
+            failed,
+            skipped,
+            recoveryErrors
+    );
+}
     private RecoveryOutcome recoverOne(
             WorkerLeaseData candidate,
             Instant now
@@ -373,12 +431,14 @@ public final class WorkerCrashRecoveryService {
         SKIPPED
     }
 
+    
     public record RecoverySummary(
-            int discoveredLeases,
-            int recoveredLeases,
-            int retriedTasks,
-            int failedTasks,
-            int skippedLeases
-    ) {
-    }
+        int discoveredLeases,
+        int recoveredLeases,
+        int retriedTasks,
+        int failedTasks,
+        int skippedLeases,
+        int recoveryErrors
+) {
+}
 }

@@ -20,7 +20,10 @@ import com.workflow.worker.monitor.WorkerLeaseExpirationMonitor;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -39,6 +42,18 @@ class WorkerLeaseExpirationMonitorIntegrationTest {
     private TaskExecutionRepository taskRepository;
 
     private WorkerLeaseService leaseService;
+    
+    private final Set<UUID> createdWorkflowIds = new HashSet<>();
+    private final Set<UUID> createdWorkerIds = new HashSet<>();
+
+    @AfterEach
+void cleanUp() throws Exception {
+    IntegrationTestCleanup.deleteFixtures(
+            connectionFactory,
+            createdWorkflowIds,
+            createdWorkerIds
+    );
+}
 
     @BeforeEach
     void setUp() {
@@ -176,6 +191,8 @@ class WorkerLeaseExpirationMonitorIntegrationTest {
 
         new PostgresWorkflowExecutionRepository(connectionFactory)
                 .save(workflow);
+        
+        createdWorkflowIds.add(workflowExecutionId);
 
         TaskExecutionData task = new TaskExecutionData(
                 taskExecutionId,
@@ -199,7 +216,8 @@ class WorkerLeaseExpirationMonitorIntegrationTest {
         );
 
         workerRepository.save(WorkerMapper.toData(worker));
-
+        createdWorkerIds.add(worker.id());
+        
         return new Fixture(
                 taskExecutionId,
                 worker.id(),

@@ -17,21 +17,31 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
+import com.workflow.persistence.model.WorkerData;
+
+import org.junit.jupiter.api.AfterEach;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.util.HashSet;
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerRegistryServiceIntegrationTest {
 
     private WorkerRegistryService service;
+    
+    private DatabaseConnectionFactory connectionFactory;
+    private final Set<UUID> createdWorkerIds = new HashSet<>();
 
     @BeforeEach
     void setUp() {
         DatabaseMigrator.migrate();
 
-        DatabaseConnectionFactory connectionFactory =
-                new DatabaseConnectionFactory(
-                        DatabaseConfig.fromEnvironment()
-                );
-
+        connectionFactory = new DatabaseConnectionFactory(
+        DatabaseConfig.fromEnvironment()
+      );
         PostgresWorkerRepository repository =
                 new PostgresWorkerRepository(connectionFactory);
 
@@ -40,6 +50,15 @@ class WorkerRegistryServiceIntegrationTest {
                 Duration.ofSeconds(30)
         );
     }
+    
+    @AfterEach
+    void cleanUp() throws Exception {
+        IntegrationTestCleanup.deleteFixtures(
+            connectionFactory,
+            Set.of(),
+            createdWorkerIds
+       );
+   }
 
     @Test
     void shouldRegisterAndRetrieveWorker() throws Exception {
@@ -47,6 +66,8 @@ class WorkerRegistryServiceIntegrationTest {
                 "worker-test-1",
                 "localhost"
         );
+        
+        createdWorkerIds.add(registered.id());
 
         Worker found = service.findById(registered.id())
                 .orElseThrow();
@@ -66,7 +87,9 @@ class WorkerRegistryServiceIntegrationTest {
                 "worker-test-2",
                 "localhost"
         );
-
+        
+        createdWorkerIds.add(registered.id());
+        
         Instant heartbeatAt = postgresPrecision(
                 registered.registeredAt().plusSeconds(5)
         );
@@ -93,6 +116,7 @@ class WorkerRegistryServiceIntegrationTest {
                 "worker-test-3",
                 "localhost"
         );
+        createdWorkerIds.add(registered.id());
 
         Worker stopped = service.stop(registered.id());
 
@@ -120,6 +144,7 @@ class WorkerRegistryServiceIntegrationTest {
                 "worker-test-4",
                 "localhost"
         );
+        createdWorkerIds.add(registered.id());
 
         Instant healthyTime =
                 registered.registeredAt().plusSeconds(10);
@@ -146,7 +171,7 @@ class WorkerRegistryServiceIntegrationTest {
                 "worker-test-5",
                 "localhost"
         );
-
+        createdWorkerIds.add(registered.id());
         service.stop(registered.id());
 
         Instant heartbeatAt = postgresPrecision(
@@ -183,11 +208,13 @@ void shouldFindUnhealthyWorkers() throws Exception {
             "healthy-worker",
             "localhost"
     );
+    createdWorkerIds.add(healthyWorker.id());
 
     Worker unhealthyWorker = service.register(
             "unhealthy-worker",
             "localhost"
     );
+    createdWorkerIds.add(unhealthyWorker.id());
 
     Instant now = unhealthyWorker.registeredAt()
             .plusSeconds(31);
@@ -224,6 +251,7 @@ void shouldNotIncludeStoppedWorkersInUnhealthyWorkers()
             "stopped-worker",
             "localhost"
     );
+    createdWorkerIds.add(worker.id());
 
     service.stop(worker.id());
 

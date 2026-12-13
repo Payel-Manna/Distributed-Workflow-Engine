@@ -19,7 +19,10 @@ import com.workflow.worker.model.WorkerLease;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -41,6 +44,18 @@ class WorkerLeaseServiceIntegrationTest {
     private TaskExecutionRepository taskRepository;
 
     private WorkerLeaseService leaseService;
+    
+    private final Set<UUID> createdWorkflowIds = new HashSet<>();
+    private final Set<UUID> createdWorkerIds = new HashSet<>();
+     
+    @AfterEach
+    void cleanUp() throws Exception {
+          IntegrationTestCleanup.deleteFixtures(
+              connectionFactory,
+              createdWorkflowIds,
+              createdWorkerIds
+        );
+}
 
     @BeforeEach
     void setUp() {
@@ -127,7 +142,95 @@ class WorkerLeaseServiceIntegrationTest {
 
         assertEquals(1, persisted.version());
         assertEquals("ACTIVE", persisted.status());
+
+        assertEquals(renewedAt, persisted.lastRenewedAt());
+
+assertEquals(
+        renewedAt.plusSeconds(30),
+        persisted.expiresAt()
+);
+
+assertEquals(acquired.leaseToken(), persisted.leaseToken());
+assertEquals(acquired.workerId(), persisted.workerId());
+assertEquals(acquired.taskExecutionId(), persisted.taskExecutionId());
     }
+
+
+       @Test
+void shouldRejectRenewalAfterLeaseExpires() throws Exception {
+
+    Fixture fixture = createFixture("RUNNING");
+
+    WorkerLease acquired = leaseService.acquire(
+            fixture.taskExecutionId(),
+            fixture.workerId(),
+            fixture.now(),
+            Duration.ofSeconds(30)
+    );
+
+    Instant expirationTime = fixture.now().plusSeconds(30);
+
+    leaseService.expire(
+            acquired.id(),
+            expirationTime
+    );
+
+    assertThrows(
+            IllegalStateException.class,
+            () -> leaseService.renew(
+                    acquired.id(),
+                    acquired.leaseToken(),
+                    expirationTime.plusSeconds(1),
+                    Duration.ofSeconds(30)
+            )
+    );
+
+    var persisted = leaseRepository.findById(acquired.id())
+            .orElseThrow();
+
+    assertEquals("EXPIRED", persisted.status());
+    assertEquals(1, persisted.version());
+    assertEquals(
+            fixture.now().plusSeconds(30),
+            persisted.expiresAt()
+    );
+}
+
+
+    @Test
+void shouldRejectRenewalAfterLeaseIsReleased() throws Exception {
+
+    Fixture fixture = createFixture("RUNNING");
+
+    WorkerLease acquired = leaseService.acquire(
+            fixture.taskExecutionId(),
+            fixture.workerId(),
+            fixture.now(),
+            Duration.ofSeconds(30)
+    );
+
+    leaseService.release(
+            acquired.id(),
+            fixture.now().plusSeconds(5)
+    );
+
+    assertThrows(
+            IllegalStateException.class,
+            () -> leaseService.renew(
+                    acquired.id(),
+                    acquired.leaseToken(),
+                    fixture.now().plusSeconds(10),
+                    Duration.ofSeconds(30)
+            )
+    );
+
+    var persisted = leaseRepository.findById(acquired.id())
+            .orElseThrow();
+
+    assertEquals("RELEASED", persisted.status());
+    assertEquals(1, persisted.version());
+}
+
 
     @Test
     void shouldRejectRenewalWithInvalidToken() throws Exception {
@@ -285,6 +388,8 @@ class WorkerLeaseServiceIntegrationTest {
         workerRepository.save(
                 WorkerMapper.toData(stoppedWorker)
         );
+
+        createdWorkerIds.add(stoppedWorker.id());
 
         assertThrows(
                 IllegalStateException.class,
@@ -449,6 +554,8 @@ void shouldAllowOnlyOneConcurrentLeaseAcquisition()
             "localhost",
             fixture.now()
     );
+    
+    createdWorkerIds.add(secondWorker.id());
 
     workerRepository.save(WorkerMapper.toData(secondWorker));
 
@@ -564,6 +671,8 @@ void shouldAllowOnlyOneConcurrentLeaseAcquisition()
 
         new PostgresWorkflowExecutionRepository(connectionFactory)
                 .save(workflow);
+        
+        createdWorkflowIds.add(workflowExecutionId);
 
         TaskExecutionData task = new TaskExecutionData(
                 taskExecutionId,
@@ -588,7 +697,9 @@ void shouldAllowOnlyOneConcurrentLeaseAcquisition()
         );
 
         workerRepository.save(WorkerMapper.toData(worker));
-
+        
+        createdWorkerIds.add(worker.id());
+        
         return new Fixture(
                 taskExecutionId,
                 worker.id(),

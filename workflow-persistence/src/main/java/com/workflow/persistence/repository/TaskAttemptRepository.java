@@ -1,3 +1,4 @@
+
 package com.workflow.persistence.repository;
 
 import com.workflow.persistence.model.TaskAttemptData;
@@ -11,6 +12,11 @@ import java.util.UUID;
 public interface TaskAttemptRepository {
 
     void save(TaskAttemptData attempt) throws SQLException;
+
+    void save(
+            Connection connection,
+            TaskAttemptData attempt
+    ) throws SQLException;
 
     void update(TaskAttemptData attempt) throws SQLException;
 
@@ -33,5 +39,10 @@ public interface TaskAttemptRepository {
     Optional<TaskAttemptData> findByTaskExecutionIdAndAttemptNumber(
             UUID taskExecutionId,
             int attemptNumber
+    ) throws SQLException;
+
+    int findLatestAttemptNumber(
+            Connection connection,
+            UUID taskExecutionId
     ) throws SQLException;
 }

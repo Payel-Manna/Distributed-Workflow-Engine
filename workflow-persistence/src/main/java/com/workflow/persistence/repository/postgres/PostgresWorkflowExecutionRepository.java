@@ -62,6 +62,24 @@ public final class PostgresWorkflowExecutionRepository
               AND version = ?
             """;
 
+
+private static final String FIND_BY_ID_FOR_UPDATE_SQL = """
+        SELECT
+            id,
+            workflow_id,
+            status,
+            definition_json,
+            created_at,
+            started_at,
+            completed_at,
+            max_observed_concurrency,
+            version
+        FROM workflow_executions
+        WHERE id = ?
+        FOR UPDATE
+        """;
+
+
     private final DatabaseConnectionFactory connectionFactory;
 
     public PostgresWorkflowExecutionRepository(
@@ -69,6 +87,64 @@ public final class PostgresWorkflowExecutionRepository
     ) {
         this.connectionFactory = connectionFactory;
     }
+
+
+@Override
+public Optional<WorkflowExecutionData> findByIdForUpdate(
+        Connection connection,
+        UUID executionId
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(executionId);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_BY_ID_FOR_UPDATE_SQL
+                 )) {
+
+        statement.setObject(1, executionId);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                return Optional.empty();
+            }
+
+            return Optional.of(mapRow(resultSet));
+        }
+    }
+}
+
+@Override
+public boolean update(
+        Connection connection,
+        WorkflowExecutionData execution,
+        long expectedVersion
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(execution);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(UPDATE_SQL)) {
+
+        statement.setString(1, execution.status());
+
+        setTimestamp(statement, 2, execution.startedAt());
+        setTimestamp(statement, 3, execution.completedAt());
+
+        statement.setInt(
+                4,
+                execution.maxObservedConcurrency()
+        );
+
+        statement.setObject(5, execution.id());
+        statement.setLong(6, expectedVersion);
+
+        return statement.executeUpdate() == 1;
+    }
+}
+
 
     @Override
 public void save(WorkflowExecutionData execution) throws SQLException {

@@ -24,6 +24,12 @@ import com.workflow.persistence.service.WorkerLeaseService;
 import com.workflow.worker.model.Worker;
 import com.workflow.worker.model.WorkerLease;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,7 +40,9 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -52,8 +60,8 @@ class WorkerCrashRecoveryServiceIntegrationTest {
     private WorkerLeaseService leaseService;
     private WorkerCrashRecoveryService recoveryService;
 
-    private UUID workflowExecutionId;
-    private UUID workerId;
+    private final Set<UUID> workflowExecutionIds = new HashSet<>();
+    private final Set<UUID> workerIds = new HashSet<>();
 
     @BeforeEach
     void setUp() {
@@ -98,39 +106,53 @@ class WorkerCrashRecoveryServiceIntegrationTest {
                 serializer
         );
 
-        workflowExecutionId = UUID.randomUUID();
+        
     }
 
     @AfterEach
-    void cleanUp() throws SQLException {
+void cleanUp() throws SQLException {
 
-        if (workflowExecutionId != null) {
-            try (Connection connection =
-                         connectionFactory.getConnection();
-                 PreparedStatement statement =
-                         connection.prepareStatement(
-                                 "DELETE FROM workflow_executions WHERE id = ?"
-                         )) {
+    try (Connection connection = connectionFactory.getConnection()) {
+        connection.setAutoCommit(false);
 
-                statement.setObject(1, workflowExecutionId);
-                statement.executeUpdate();
+        try {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM workflow_executions WHERE id = ?")) {
+
+                for (UUID id : workflowExecutionIds) {
+                    statement.setObject(1, id);
+                    statement.addBatch();
+                }
+
+                if (!workflowExecutionIds.isEmpty()) {
+                    statement.executeBatch();
+                }
             }
-        }
 
-        if (workerId != null) {
-            try (Connection connection =
-                         connectionFactory.getConnection();
-                 PreparedStatement statement =
-                         connection.prepareStatement(
-                                 "DELETE FROM workers WHERE id = ?"
-                         )) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM workers WHERE id = ?")) {
 
-                statement.setObject(1, workerId);
-                statement.executeUpdate();
+                for (UUID id : workerIds) {
+                    statement.setObject(1, id);
+                    statement.addBatch();
+                }
+
+                if (!workerIds.isEmpty()) {
+                    statement.executeBatch();
+                }
             }
+
+            connection.commit();
+
+        } catch (SQLException | RuntimeException exception) {
+            connection.rollback();
+            throw exception;
         }
+    } finally {
+        workflowExecutionIds.clear();
+        workerIds.clear();
     }
-
+}
     // --------------------------------------------------
     // TEST 1: Retry when attempts remain
     // --------------------------------------------------
@@ -281,6 +303,307 @@ class WorkerCrashRecoveryServiceIntegrationTest {
         assertEquals(1, attempts.size());
         assertEquals("FAILED", attempts.get(0).status());
     }
+       
+       
+    // --------------------------------------------------
+    // TEST 4: Concurrent recovery must not recover twice
+    // --------------------------------------------------
+
+    @Test
+    void shouldRecoverSameLeaseOnlyOnceConcurrently() throws Exception {
+
+        Fixture fixture = createRunningTaskFixture(3, 1);
+
+        Instant recoveryTime = fixture.now().plusSeconds(6);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try {
+            Future<WorkerCrashRecoveryService.RecoverySummary> first =
+                    executor.submit(() -> {
+                        ready.countDown();
+                        start.await();
+                        return recoveryService.recoverExpiredLeases(recoveryTime);
+                    });
+
+            Future<WorkerCrashRecoveryService.RecoverySummary> second =
+                    executor.submit(() -> {
+                        ready.countDown();
+                        start.await();
+                        return recoveryService.recoverExpiredLeases(recoveryTime);
+                    });
+
+            // Ensure both threads are ready before starting recovery.
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+
+            // Release both recovery processes simultaneously.
+            start.countDown();
+
+            WorkerCrashRecoveryService.RecoverySummary firstSummary =
+                    first.get(15, TimeUnit.SECONDS);
+
+            WorkerCrashRecoveryService.RecoverySummary secondSummary =
+                    second.get(15, TimeUnit.SECONDS);
+
+            int totalDiscovered =
+                    firstSummary.discoveredLeases()
+                    + secondSummary.discoveredLeases();
+
+            int totalRecovered =
+                    firstSummary.recoveredLeases()
+                    + secondSummary.recoveredLeases();
+
+            int totalRetried =
+                    firstSummary.retriedTasks()
+                    + secondSummary.retriedTasks();
+
+            int totalSkipped =
+                    firstSummary.skippedLeases()
+                    + secondSummary.skippedLeases();
+
+            // Exactly one process must recover the lease.
+            assertEquals(1, totalRecovered);
+
+            // Exactly one retry must be scheduled.
+            assertEquals(1, totalRetried);
+
+            // Both processes may discover the lease, or one may
+            // discover it after the other has already recovered it.
+            assertTrue(totalDiscovered >= 1);
+            assertTrue(totalDiscovered <= 2);
+
+            // Every discovered lease must be either recovered or skipped.
+            assertEquals(totalDiscovered, totalRecovered + totalSkipped);
+
+            // Verify task state.
+            TaskExecutionData task = taskRepository
+                    .findById(fixture.taskExecutionId())
+                    .orElseThrow();
+
+            assertEquals("READY", task.status());
+            assertNotNull(task.nextRetryAt());
+
+            // Verify only one attempt was failed.
+            List<TaskAttemptData> attempts =
+                    attemptRepository.findByTaskExecutionId(
+                            fixture.taskExecutionId()
+                    );
+
+            assertEquals(1, attempts.size());
+            assertEquals("FAILED", attempts.get(0).status());
+
+            // Verify lease was expired exactly once.
+            WorkerLeaseDataAssertions.assertExpired(
+                    leaseRepository,
+                    fixture.leaseId()
+            );
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+ 
+
+    // --------------------------------------------------
+    // TEST 5: Recover multiple expired leases in one cycle
+    // --------------------------------------------------
+
+    @Test
+    void shouldRecoverMultipleExpiredLeasesInOneCycle() throws Exception {
+
+        Fixture firstFixture = createRunningTaskFixture(3, 1);
+        Fixture secondFixture = createRunningTaskFixture(2, 1);
+
+        Instant recoveryTime = Instant.now()
+                .plusSeconds(10)
+                .truncatedTo(ChronoUnit.MICROS);
+
+        WorkerCrashRecoveryService.RecoverySummary summary =
+                recoveryService.recoverExpiredLeases(recoveryTime);
+
+        assertEquals(2, summary.discoveredLeases());
+        assertEquals(2, summary.recoveredLeases());
+        assertEquals(2, summary.retriedTasks());
+        assertEquals(0, summary.failedTasks());
+        assertEquals(0, summary.skippedLeases());
+
+        // Verify first task.
+        TaskExecutionData firstTask = taskRepository
+                .findById(firstFixture.taskExecutionId())
+                .orElseThrow();
+
+        assertEquals("READY", firstTask.status());
+        assertNotNull(firstTask.nextRetryAt());
+
+        // Verify second task.
+        TaskExecutionData secondTask = taskRepository
+                .findById(secondFixture.taskExecutionId())
+                .orElseThrow();
+
+        assertEquals("READY", secondTask.status());
+        assertNotNull(secondTask.nextRetryAt());
+
+        // Verify both abandoned attempts.
+        List<TaskAttemptData> firstAttempts =
+                attemptRepository.findByTaskExecutionId(
+                        firstFixture.taskExecutionId()
+                );
+
+        List<TaskAttemptData> secondAttempts =
+                attemptRepository.findByTaskExecutionId(
+                        secondFixture.taskExecutionId()
+                );
+
+        assertEquals(1, firstAttempts.size());
+        assertEquals("FAILED", firstAttempts.get(0).status());
+
+        assertEquals(1, secondAttempts.size());
+        assertEquals("FAILED", secondAttempts.get(0).status());
+
+        // Verify both leases expired.
+        WorkerLeaseDataAssertions.assertExpired(
+                leaseRepository,
+                firstFixture.leaseId()
+        );
+
+        WorkerLeaseDataAssertions.assertExpired(
+                leaseRepository,
+                secondFixture.leaseId()
+        );
+    }
+
+
+       
+
+@Test
+void shouldContinueRecoveringOtherLeasesWhenOneLeaseFails() throws Exception {
+
+    // First fixture will fail during recovery.
+    Fixture invalidFixture = createRunningTaskFixture(3, 1);
+
+    // Second fixture should recover successfully.
+    Fixture validFixture = createRunningTaskFixture(3, 1);
+
+    WorkflowDefinitionSerializer serializer =
+            new WorkflowDefinitionSerializer(new ObjectMapper());
+
+    // Valid JSON, but it does not contain the task "process-payment".
+    WorkflowDefinition invalidDefinition = new WorkflowDefinition(
+            "invalid-recovery-workflow-" + UUID.randomUUID(),
+            List.of(
+                    new TaskDefinition(
+                            "different-task",
+                            List.of(),
+                            RetryPolicy.noRetries()
+                    )
+            )
+    );
+
+    String invalidJson = serializer.serialize(invalidDefinition);
+
+    // Corrupt only the first workflow's logical definition.
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement = connection.prepareStatement("""
+                 UPDATE workflow_executions
+                 SET definition_json = ?::jsonb
+                 WHERE id = (
+                     SELECT workflow_execution_id
+                     FROM task_executions
+                     WHERE id = ?
+                 )
+                 """)) {
+
+        statement.setString(1, invalidJson);
+        statement.setObject(2, invalidFixture.taskExecutionId());
+
+        assertEquals(1, statement.executeUpdate());
+    }
+
+    // Make the invalid lease expire before the valid lease.
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement = connection.prepareStatement("""
+                 UPDATE worker_leases
+                 SET expires_at = ?
+                 WHERE id = ?
+                 """)) {
+
+        statement.setObject(
+                1,
+                java.sql.Timestamp.from(
+                        invalidFixture.now().plusSeconds(1)
+                )
+        );
+        statement.setObject(2, invalidFixture.leaseId());
+
+        assertEquals(1, statement.executeUpdate());
+    }
+
+    Instant recoveryTime = validFixture.now().plusSeconds(6);
+
+    WorkerCrashRecoveryService.RecoverySummary summary =
+            recoveryService.recoverExpiredLeases(recoveryTime);
+
+    // Verify recovery summary.
+    assertEquals(2, summary.discoveredLeases());
+    assertEquals(1, summary.recoveredLeases());
+    assertEquals(1, summary.retriedTasks());
+    assertEquals(0, summary.failedTasks());
+    assertEquals(0, summary.skippedLeases());
+    assertEquals(1, summary.recoveryErrors());
+
+    // -----------------------------------------------
+    // First fixture: recovery failed and rolled back.
+    // -----------------------------------------------
+
+    TaskExecutionData invalidTask = taskRepository
+            .findById(invalidFixture.taskExecutionId())
+            .orElseThrow();
+
+    assertEquals("RUNNING", invalidTask.status());
+
+    List<TaskAttemptData> invalidAttempts =
+            attemptRepository.findByTaskExecutionId(
+                    invalidFixture.taskExecutionId()
+            );
+
+    assertEquals(1, invalidAttempts.size());
+    assertEquals("RUNNING", invalidAttempts.get(0).status());
+
+    var invalidLease = leaseRepository
+            .findById(invalidFixture.leaseId())
+            .orElseThrow();
+
+    assertEquals("ACTIVE", invalidLease.status());
+
+    // -----------------------------------------------
+    // Second fixture: recovery succeeded.
+    // -----------------------------------------------
+
+    TaskExecutionData validTask = taskRepository
+            .findById(validFixture.taskExecutionId())
+            .orElseThrow();
+
+    assertEquals("READY", validTask.status());
+    assertNotNull(validTask.nextRetryAt());
+
+    List<TaskAttemptData> validAttempts =
+            attemptRepository.findByTaskExecutionId(
+                    validFixture.taskExecutionId()
+            );
+
+    assertEquals(1, validAttempts.size());
+    assertEquals("FAILED", validAttempts.get(0).status());
+
+    WorkerLeaseDataAssertions.assertExpired(
+            leaseRepository,
+            validFixture.leaseId()
+    );
+}
 
     // --------------------------------------------------
     // TEST FIXTURE
@@ -296,7 +619,9 @@ class WorkerCrashRecoveryServiceIntegrationTest {
 
         String workflowId =
                 "crash-recovery-" + UUID.randomUUID();
-
+        
+        UUID workflowExecutionId = UUID.randomUUID();
+        workflowExecutionIds.add(workflowExecutionId);
         String taskId = "process-payment";
 
         UUID taskExecutionId = UUID.randomUUID();
@@ -360,21 +685,22 @@ class WorkerCrashRecoveryServiceIntegrationTest {
         taskRepository.save(task);
 
         Worker worker = Worker.register(
-                "recovery-worker-" + UUID.randomUUID(),
-                "localhost",
-                now
-        );
+        "recovery-worker-" + UUID.randomUUID(),
+        "localhost",
+        now
+);
 
-        workerRepository.save(WorkerMapper.toData(worker));
+workerRepository.save(WorkerMapper.toData(worker));
 
-        workerId = worker.id();
+UUID workerId = worker.id();
+workerIds.add(workerId);
 
-        WorkerLease lease = leaseService.acquire(
-                taskExecutionId,
-                workerId,
-                now,
-                Duration.ofSeconds(5)
-        );
+WorkerLease lease = leaseService.acquire(
+        taskExecutionId,
+        workerId,
+        now,
+        Duration.ofSeconds(5)
+);
 
         TaskAttemptData attempt = new TaskAttemptData(
                 UUID.randomUUID(),

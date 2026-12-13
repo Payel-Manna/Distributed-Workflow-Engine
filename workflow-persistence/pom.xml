@@ -30,6 +30,13 @@
               <version>${project.version}</version>
         </dependency>
 
+        <dependency>
+    <groupId>com.workflow</groupId>
+    <artifactId>workflow-observability</artifactId>
+    <version>${project.version}</version>
+</dependency>
+
+
         <!-- PostgreSQL JDBC driver -->
         <dependency>
             <groupId>org.postgresql</groupId>

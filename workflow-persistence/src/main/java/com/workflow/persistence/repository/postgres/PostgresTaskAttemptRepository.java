@@ -120,29 +120,56 @@ public class PostgresTaskAttemptRepository
             WHERE task_execution_id = ?
               AND attempt_number = ?
             """;
+    
+    private static final String FIND_LATEST_ATTEMPT_NUMBER_SQL = """
+        SELECT COALESCE(MAX(attempt_number), 0)
+        FROM task_attempts
+        WHERE task_execution_id = ?
+        """;
+    
+        @Override
+public void save(TaskAttemptData attempt) throws SQLException {
 
-    @Override
-    public void save(TaskAttemptData attempt) throws SQLException {
-
-        try (Connection connection = connectionFactory.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(INSERT_SQL)) {
-
-            statement.setObject(1, attempt.id());
-            statement.setObject(2, attempt.taskExecutionId());
-            statement.setInt(3, attempt.attemptNumber());
-            statement.setString(4, attempt.status());
-            statement.setString(5, attempt.workerId());
-
-            setInstant(statement, 6, attempt.startedAt());
-            setInstant(statement, 7, attempt.completedAt());
-            setNullableLong(statement, 8, attempt.durationMillis());
-
-            statement.setString(9, attempt.errorMessage());
-
-            statement.executeUpdate();
-        }
+    try (Connection connection = connectionFactory.getConnection()) {
+        save(connection, attempt);
     }
+}
+
+/**
+ * Inserts an attempt using a caller-managed transaction.
+ *
+ * Does not commit, rollback, or close the connection.
+ */
+@Override
+public void save(
+        Connection connection,
+        TaskAttemptData attempt
+) throws SQLException {
+
+    if (connection == null || attempt == null) {
+        throw new IllegalArgumentException(
+                "Connection and attempt cannot be null"
+        );
+    }
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(INSERT_SQL)) {
+
+        statement.setObject(1, attempt.id());
+        statement.setObject(2, attempt.taskExecutionId());
+        statement.setInt(3, attempt.attemptNumber());
+        statement.setString(4, attempt.status());
+        statement.setString(5, attempt.workerId());
+
+        setInstant(statement, 6, attempt.startedAt());
+        setInstant(statement, 7, attempt.completedAt());
+        setNullableLong(statement, 8, attempt.durationMillis());
+
+        statement.setString(9, attempt.errorMessage());
+
+        statement.executeUpdate();
+    }
+}
 
     @Override
     public void update(TaskAttemptData attempt) throws SQLException {
@@ -328,7 +355,37 @@ public Optional<TaskAttemptData> findRunningByTaskExecutionIdForUpdate(
             }
         }
     }
+     
+         @Override
+public int findLatestAttemptNumber(
+        Connection connection,
+        UUID taskExecutionId
+) throws SQLException {
 
+    if (connection == null || taskExecutionId == null) {
+        throw new IllegalArgumentException(
+                "Connection and task execution ID cannot be null"
+        );
+    }
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_LATEST_ATTEMPT_NUMBER_SQL
+                 )) {
+
+        statement.setObject(1, taskExecutionId);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                throw new SQLException(
+                        "Could not determine latest attempt number"
+                );
+            }
+
+            return resultSet.getInt(1);
+        }
+    }
+}
     private TaskAttemptData mapRow(ResultSet resultSet)
             throws SQLException {
 

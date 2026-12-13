@@ -114,6 +114,242 @@ public class PostgresTaskExecutionRepository
             WHERE id = ?
               AND version = ?
             """;
+    
+    private static final String FIND_NEXT_ELIGIBLE_READY_TASK_SQL = """
+        SELECT id,
+               workflow_execution_id,
+               task_id,
+               status,
+               started_at,
+               completed_at,
+               duration_ms,
+               output_json,
+               failure_message,
+               version,
+               next_retry_at
+        FROM task_executions
+        WHERE status = 'READY'
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY next_retry_at NULLS FIRST, id
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+        """;
+
+
+        private static final String COUNT_ELIGIBLE_READY_TASKS_SQL = """
+        SELECT COUNT(*)
+        FROM task_executions
+        WHERE status = 'READY'
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        """;
+
+       
+private static final String FIND_BY_WORKFLOW_ID_FOR_UPDATE_SQL = """
+        SELECT
+            id,
+            workflow_execution_id,
+            task_id,
+            status,
+            started_at,
+            completed_at,
+            duration_ms,
+            output_json,
+            failure_message,
+            version,
+            next_retry_at
+        FROM task_executions
+        WHERE workflow_execution_id = ?
+        ORDER BY task_id
+        """;
+
+private static final String ACTIVATE_ELIGIBLE_PENDING_TASKS_SQL = """
+        UPDATE task_executions task
+        SET status = 'READY',
+            version = version + 1
+        WHERE task.workflow_execution_id = ?
+          AND task.status = 'PENDING'
+          AND EXISTS (
+              SELECT 1
+              FROM task_dependencies dependency
+              WHERE dependency.workflow_execution_id =
+                        task.workflow_execution_id
+                AND dependency.task_id = task.task_id
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM task_dependencies dependency
+              JOIN task_executions prerequisite
+                ON prerequisite.workflow_execution_id =
+                       dependency.workflow_execution_id
+               AND prerequisite.task_id =
+                       dependency.depends_on_task_id
+              WHERE dependency.workflow_execution_id =
+                        task.workflow_execution_id
+                AND dependency.task_id = task.task_id
+                AND prerequisite.status <> 'COMPLETED'
+          )
+        """;
+
+private static final String BLOCK_UNSTARTED_TASKS_SQL = """
+        UPDATE task_executions
+        SET status = 'BLOCKED',
+            completed_at = ?,
+            next_retry_at = NULL,
+            version = version + 1
+        WHERE workflow_execution_id = ?
+          AND status IN ('PENDING', 'READY')
+        """;
+
+private static final String BLOCK_DEPENDENT_TASKS_SQL = """
+        WITH RECURSIVE dependent_tasks(task_id) AS (
+            SELECT task_id
+            FROM task_dependencies
+            WHERE workflow_execution_id = ?
+              AND depends_on_task_id = ?
+
+            UNION
+
+            SELECT dependency.task_id
+            FROM task_dependencies dependency
+            JOIN dependent_tasks parent
+              ON dependency.depends_on_task_id = parent.task_id
+            WHERE dependency.workflow_execution_id = ?
+        )
+        UPDATE task_executions task
+        SET status = 'BLOCKED',
+            completed_at = ?,
+            next_retry_at = NULL,
+            version = version + 1
+        WHERE task.workflow_execution_id = ?
+          AND task.task_id IN (
+              SELECT task_id FROM dependent_tasks
+          )
+          AND task.status IN ('PENDING', 'READY')
+        """;
+      
+        @Override
+public int blockDependentTasks(
+        Connection connection,
+        UUID workflowExecutionId,
+        String failedTaskId,
+        Instant completedAt
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(workflowExecutionId);
+    Objects.requireNonNull(failedTaskId);
+    Objects.requireNonNull(completedAt);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         BLOCK_DEPENDENT_TASKS_SQL
+                 )) {
+
+        statement.setObject(1, workflowExecutionId);
+        statement.setString(2, failedTaskId);
+        statement.setObject(3, workflowExecutionId);
+        setInstant(statement, 4, completedAt);
+        statement.setObject(5, workflowExecutionId);
+
+        return statement.executeUpdate();
+    }
+}
+@Override
+public List<TaskExecutionData> findByWorkflowExecutionId(
+        Connection connection,
+        UUID workflowExecutionId
+) throws SQLException {
+
+    Objects.requireNonNull(connection, "Connection cannot be null");
+    Objects.requireNonNull(workflowExecutionId, "Workflow ID cannot be null");
+
+    List<TaskExecutionData> tasks = new ArrayList<>();
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_BY_WORKFLOW_ID_FOR_UPDATE_SQL
+                 )) {
+
+        statement.setObject(1, workflowExecutionId);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                tasks.add(mapRow(resultSet));
+            }
+        }
+    }
+
+    return tasks;
+}
+
+@Override
+public int activateEligiblePendingTasks(
+        Connection connection,
+        UUID workflowExecutionId
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(workflowExecutionId);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         ACTIVATE_ELIGIBLE_PENDING_TASKS_SQL
+                 )) {
+
+        statement.setObject(1, workflowExecutionId);
+        return statement.executeUpdate();
+    }
+}
+
+@Override
+public int blockUnstartedTasks(
+        Connection connection,
+        UUID workflowExecutionId,
+        Instant completedAt
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(workflowExecutionId);
+    Objects.requireNonNull(completedAt);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         BLOCK_UNSTARTED_TASKS_SQL
+                 )) {
+
+        setInstant(statement, 1, completedAt);
+        statement.setObject(2, workflowExecutionId);
+
+        return statement.executeUpdate();
+    }
+}
+
+
+       @Override
+public long countEligibleReadyTasks(Instant now) throws SQLException {
+
+    Objects.requireNonNull(now, "now cannot be null");
+
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement =
+                 connection.prepareStatement(
+                         COUNT_ELIGIBLE_READY_TASKS_SQL
+                 )) {
+
+        setInstant(statement, 1, now);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                throw new SQLException(
+                        "Failed to count eligible ready tasks"
+                );
+            }
+
+            return resultSet.getLong(1);
+        }
+    }
+}
+
 
     @Override
     public void save(TaskExecutionData taskExecution) {
@@ -171,7 +407,31 @@ public class PostgresTaskExecutionRepository
             statement.executeUpdate();
         }
     }
+     
+      @Override
+public Optional<TaskExecutionData> findNextEligibleReadyTaskForUpdate(
+        Connection connection,
+        Instant now
+) throws SQLException {
 
+    if (connection == null || now == null) {
+        throw new IllegalArgumentException("Connection and now must not be null");
+    }
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(FIND_NEXT_ELIGIBLE_READY_TASK_SQL)) {
+
+        setInstant(statement, 1, now);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                return Optional.empty();
+            }
+
+            return Optional.of(mapRow(resultSet));
+        }
+    }
+}
     @Override
     public Optional<TaskExecutionData> findById(UUID id) {
 

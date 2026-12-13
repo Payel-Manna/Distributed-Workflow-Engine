@@ -1,7 +1,0 @@
-com/workflow/worker/model/WorkerHealth.class
-com/workflow/worker/model/WorkerStatus.class
-com/workflow/worker/monitor/WorkerLeaseExpirationMonitor.class
-com/workflow/worker/monitor/WorkerLivenessMonitor.class
-com/workflow/worker/model/LeaseStatus.class
-com/workflow/worker/model/WorkerLease.class
-com/workflow/worker/model/Worker.class

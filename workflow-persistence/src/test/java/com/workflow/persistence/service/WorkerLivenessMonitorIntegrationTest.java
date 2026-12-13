@@ -11,7 +11,11 @@ import com.workflow.worker.monitor.WorkerLivenessMonitor;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.time.Clock;
@@ -28,7 +32,7 @@ class WorkerLivenessMonitorIntegrationTest {
     private DatabaseConnectionFactory connectionFactory;
     private PostgresWorkerRepository repository;
     private WorkerRegistryService registryService;
-
+    private final Set<UUID> createdWorkerIds = new HashSet<>();
     @BeforeEach
     void setUp() throws Exception {
         DatabaseMigrator.migrate();
@@ -48,6 +52,16 @@ class WorkerLivenessMonitorIntegrationTest {
       
         
     }
+
+    @AfterEach
+    void cleanUp() throws Exception {
+       IntegrationTestCleanup.deleteFixtures(
+            connectionFactory,
+            Set.of(),
+            createdWorkerIds
+    );
+    }
+
      @Test
 void shouldDetectUnhealthyWorkersUsingPostgres()
         throws Exception {
@@ -63,7 +77,8 @@ void shouldDetectUnhealthyWorkersUsingPostgres()
     );
 
     repository.save(WorkerMapper.toData(staleWorker));
-
+    createdWorkerIds.add(staleWorker.id());
+    
     List<Worker> detectedWorkers =
             new CopyOnWriteArrayList<>();
 

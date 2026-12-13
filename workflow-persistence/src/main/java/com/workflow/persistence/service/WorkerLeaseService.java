@@ -51,167 +51,291 @@ public class WorkerLeaseService {
      * of an old lease, and insertion of the new lease are all
      * handled in one database transaction.
      */
-    public WorkerLease acquire(
-            UUID taskExecutionId,
-            UUID workerId,
-            Instant now,
-            Duration leaseDuration
-    ) throws SQLException {
+   
+    /**
+ * Acquires a worker lease using its own database transaction.
+ */
+public WorkerLease acquire(
+        UUID taskExecutionId,
+        UUID workerId,
+        Instant now,
+        Duration leaseDuration
+) throws SQLException {
 
-        Objects.requireNonNull(taskExecutionId);
-        Objects.requireNonNull(workerId);
-        Objects.requireNonNull(now);
-        Objects.requireNonNull(leaseDuration);
+    Objects.requireNonNull(taskExecutionId);
+    Objects.requireNonNull(workerId);
+    Objects.requireNonNull(now);
+    Objects.requireNonNull(leaseDuration);
 
-        try (Connection connection = connectionFactory.getConnection()) {
+    try (Connection connection = connectionFactory.getConnection()) {
 
-            connection.setAutoCommit(false);
+        connection.setAutoCommit(false);
 
-            try {
-                // Step 1: Lock the task row.
-                TaskExecutionData task = taskExecutionRepository
-                        .findByIdForUpdate(connection, taskExecutionId)
-                        .orElseThrow(() ->
-                                new IllegalArgumentException(
-                                        "Task execution not found: "
-                                                + taskExecutionId
-                                )
-                        );
+        try {
+            WorkerLease lease = acquire(
+                    connection,
+                    taskExecutionId,
+                    workerId,
+                    now,
+                    leaseDuration
+            );
 
-                // Step 2: Validate task status.
-                if (!"READY".equals(task.status())
-                        && !"RUNNING".equals(task.status())) {
+            connection.commit();
+            return lease;
 
-                    throw new IllegalStateException(
-                            "Task is not eligible for a worker lease: "
-                                    + task.status()
-                    );
-                }
+        } catch (SQLException exception) {
 
-                // Step 3: Enforce retry deadline.
-                // A task cannot be leased before nextRetryAt.
-                if (task.nextRetryAt() != null
-                        && task.nextRetryAt().isAfter(now)) {
+            rollbackQuietly(connection, exception);
 
-                    throw new IllegalStateException(
-                            "Task is not eligible for retry until "
-                                    + task.nextRetryAt()
-                    );
-                }
-
-                // Step 4: Lock and validate the worker row.
-                WorkerData worker = workerRepository
-                        .findByIdForUpdate(connection, workerId)
-                        .orElseThrow(() ->
-                                new IllegalArgumentException(
-                                        "Worker not found: " + workerId
-                                )
-                        );
-
-                if (!"ACTIVE".equals(worker.status())) {
-                    throw new IllegalStateException(
-                            "Cannot assign a lease to an inactive worker"
-                    );
-                }
-
-                // Step 5: Find the existing active lease.
-                Optional<WorkerLeaseData> existing =
-                        leaseRepository.findActiveByTaskExecutionId(
-                                connection,
-                                taskExecutionId
-                        );
-
-                if (existing.isPresent()) {
-
-                    WorkerLease current =
-                            WorkerLeaseMapper.toDomain(existing.get());
-
-                    // Reject if the existing lease has not expired.
-                    if (!current.isExpiredAt(now)) {
-                        throw new LeaseAcquisitionConflictException(
-                                "Task already has an active lease: "
-                                        + taskExecutionId
-                        );
-                    }
-
-                    // Step 6: Expire the old lease.
-                    WorkerLease expired = current.expire(now);
-
-                    boolean expiredSuccessfully =
-                            leaseRepository.update(
-                                    connection,
-                                    WorkerLeaseMapper.toData(expired),
-                                    current.version()
-                            );
-
-                    if (!expiredSuccessfully) {
-                        throw new LeaseConcurrencyException(
-                                "Lease changed while attempting expiration: "
-                                        + current.id()
-                        );
-                    }
-                }
-
-                // Step 7: Create the replacement lease.
-                WorkerLease newLease = WorkerLease.acquire(
-                        taskExecutionId,
-                        workerId,
-                        now,
-                        leaseDuration
+            if ("23505".equals(exception.getSQLState())) {
+                throw new LeaseAcquisitionConflictException(
+                        "Another worker acquired a lease for this task",
+                        exception
                 );
-
-                // Save using the same transaction connection.
-                leaseRepository.save(
-                        connection,
-                        WorkerLeaseMapper.toData(newLease)
-                );
-
-                // Step 8: Commit everything together.
-                connection.commit();
-
-                return newLease;
-
-            } catch (SQLException exception) {
-
-                rollbackQuietly(connection, exception);
-
-                // PostgreSQL unique constraint violation.
-                if ("23505".equals(exception.getSQLState())) {
-                    throw new LeaseAcquisitionConflictException(
-                            "Another worker acquired a lease for this task",
-                            exception
-                    );
-                }
-
-                throw exception;
-
-            } catch (RuntimeException exception) {
-
-                rollbackQuietly(connection, exception);
-                throw exception;
             }
+
+            throw exception;
+
+        } catch (RuntimeException exception) {
+
+            rollbackQuietly(connection, exception);
+            throw exception;
+        }
+    }
+}
+
+/**
+ * Acquires a worker lease using a caller-managed transaction.
+ *
+ * Does not commit, rollback, or close the supplied connection.
+ */
+public WorkerLease acquire(
+        Connection connection,
+        UUID taskExecutionId,
+        UUID workerId,
+        Instant now,
+        Duration leaseDuration
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(taskExecutionId);
+    Objects.requireNonNull(workerId);
+    Objects.requireNonNull(now);
+    Objects.requireNonNull(leaseDuration);
+
+    // Step 1: Lock the task row.
+    TaskExecutionData task = taskExecutionRepository
+            .findByIdForUpdate(connection, taskExecutionId)
+            .orElseThrow(() ->
+                    new IllegalArgumentException(
+                            "Task execution not found: " + taskExecutionId
+                    )
+            );
+
+    // Step 2: Validate task status.
+    if (!"READY".equals(task.status())
+            && !"RUNNING".equals(task.status())) {
+
+        throw new IllegalStateException(
+                "Task is not eligible for a worker lease: "
+                        + task.status()
+        );
+    }
+
+    // Step 3: Enforce retry deadline.
+    if (task.nextRetryAt() != null
+            && task.nextRetryAt().isAfter(now)) {
+
+        throw new IllegalStateException(
+                "Task is not eligible for retry until "
+                        + task.nextRetryAt()
+        );
+    }
+
+    // Step 4: Lock and validate the worker row.
+    WorkerData worker = workerRepository
+            .findByIdForUpdate(connection, workerId)
+            .orElseThrow(() ->
+                    new IllegalArgumentException(
+                            "Worker not found: " + workerId
+                    )
+            );
+
+    if (!"ACTIVE".equals(worker.status())) {
+        throw new IllegalStateException(
+                "Cannot assign a lease to an inactive worker"
+        );
+    }
+
+    // Step 5: Find an existing active lease.
+    Optional<WorkerLeaseData> existing =
+            leaseRepository.findActiveByTaskExecutionId(
+                    connection,
+                    taskExecutionId
+            );
+
+    if (existing.isPresent()) {
+
+        WorkerLease current =
+                WorkerLeaseMapper.toDomain(existing.get());
+
+        if (!current.isExpiredAt(now)) {
+            throw new LeaseAcquisitionConflictException(
+                    "Task already has an active lease: "
+                            + taskExecutionId
+            );
+        }
+
+        // Expire the previous lease.
+        WorkerLease expired = current.expire(now);
+
+        boolean expiredSuccessfully =
+                leaseRepository.update(
+                        connection,
+                        WorkerLeaseMapper.toData(expired),
+                        current.version()
+                );
+
+        if (!expiredSuccessfully) {
+            throw new LeaseConcurrencyException(
+                    "Lease changed while attempting expiration: "
+                            + current.id()
+            );
         }
     }
 
-    public WorkerLease renew(
-            UUID leaseId,
-            UUID leaseToken,
-            Instant now,
-            Duration leaseDuration
-    ) throws SQLException {
+    // Step 6: Create the new lease.
+    WorkerLease newLease = WorkerLease.acquire(
+            taskExecutionId,
+            workerId,
+            now,
+            leaseDuration
+    );
 
-        WorkerLease current = findLease(leaseId);
+    // Step 7: Save using the caller's transaction.
+    try {
+        leaseRepository.save(
+                connection,
+                WorkerLeaseMapper.toData(newLease)
+        );
+    } catch (SQLException exception) {
 
-        WorkerLease renewed = current.renew(
-                leaseToken,
-                now,
-                leaseDuration
+        if ("23505".equals(exception.getSQLState())) {
+            throw new LeaseAcquisitionConflictException(
+                    "Another worker acquired a lease for this task",
+                    exception
+            );
+        }
+
+        throw exception;
+    }
+
+    // No commit here. The caller owns the transaction.
+    return newLease;
+}
+    
+/**
+ * Renews a lease atomically.
+ *
+ * Lock ordering:
+ * 1. Task execution row
+ * 2. Worker lease row
+ *
+ * This matches the lock ordering used by crash recovery.
+ */
+public WorkerLease renew(
+        UUID leaseId,
+        UUID leaseToken,
+        Instant now,
+        Duration leaseDuration
+) throws SQLException {
+
+    Objects.requireNonNull(leaseId, "Lease ID cannot be null");
+    Objects.requireNonNull(leaseToken, "Lease token cannot be null");
+    Objects.requireNonNull(now, "Renewal time cannot be null");
+    Objects.requireNonNull(leaseDuration, "Lease duration cannot be null");
+
+    /*
+     * Preliminary read obtains the task ID.
+     * We re-read and lock the lease inside the transaction.
+     */
+    WorkerLeaseData initialLeaseData = leaseRepository.findById(leaseId)
+            .orElseThrow(() ->
+                    new LeaseNotFoundException(
+                            "Lease not found: " + leaseId
+                    )
+            );
+
+    UUID taskExecutionId = initialLeaseData.taskExecutionId();
+
+    try (Connection connection = connectionFactory.getConnection()) {
+
+        connection.setAutoCommit(false);
+
+        try {
+            // 1. Lock task first.
+            TaskExecutionData task = taskExecutionRepository
+                    .findByIdForUpdate(connection, taskExecutionId)
+                    .orElseThrow(() ->
+                            new IllegalStateException(
+                                    "Task execution not found: "
+                                            + taskExecutionId
+                            )
+                    );
+
+            
+// 2. Lock lease second.
+WorkerLeaseData currentLeaseData = leaseRepository
+        .findByIdForUpdate(connection, leaseId)
+        .orElseThrow(() ->
+                new LeaseNotFoundException(
+                        "Lease not found: " + leaseId
+                )
         );
 
-        updateOrThrow(renewed, current.version());
+WorkerLease current =
+        WorkerLeaseMapper.toDomain(currentLeaseData);
 
-        return renewed;
+// 3. Validate the lease token and renewal conditions first.
+WorkerLease renewed = current.renew(
+        leaseToken,
+        now,
+        leaseDuration
+);
+
+// 4. Verify that the task is still RUNNING.
+if (!"RUNNING".equals(task.status())) {
+    throw new IllegalStateException(
+            "Cannot renew lease for task in status: "
+                    + task.status()
+    );
+}
+
+
+            // 5. Persist using optimistic version validation.
+            boolean updated = leaseRepository.update(
+                    connection,
+                    WorkerLeaseMapper.toData(renewed),
+                    current.version()
+            );
+
+            if (!updated) {
+                throw new LeaseConcurrencyException(
+                        "Lease was concurrently modified: " + leaseId
+                );
+            }
+
+            connection.commit();
+
+            return renewed;
+
+        } catch (SQLException | RuntimeException exception) {
+
+            rollbackQuietly(connection, exception);
+            throw exception;
+        }
     }
+}
 
     public WorkerLease release(
             UUID leaseId,

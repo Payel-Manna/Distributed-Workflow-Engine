@@ -1,5 +1,0 @@
-com/workflow/worker/monitor/WorkerLivenessMonitorTest.class
-com/workflow/worker/model/WorkerTest.class
-com/workflow/worker/model/WorkerLeaseTest.class
-com/workflow/worker/monitor/WorkerLeaseExpirationMonitorTest.class
-com/workflow/worker/monitor/WorkerLeaseExpirationMonitorTest$1.class
