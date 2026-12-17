@@ -46,7 +46,9 @@ public final class PostgresWorkflowLifecycleListener
                 startedAt,
                 null,
                 current.maxObservedConcurrency(),
-                current.version()
+                current.version() + 1,
+                current.idempotencyKey(),
+                current.requestHash()
         ));
     }
 
@@ -62,7 +64,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.durationMillis(),
                 current.outputJson(),
                 current.failureMessage(),
-                current.version()
+                current.version() + 1,
+                current.nextRetryAt()
         ));
     }
 
@@ -78,7 +81,8 @@ public final class PostgresWorkflowLifecycleListener
                 null,
                 current.outputJson(),
                 null,
-                current.version()
+                current.version() + 1,
+                current.nextRetryAt()
         ));
     }
 
@@ -103,7 +107,8 @@ public final class PostgresWorkflowLifecycleListener
                 durationMillis,
                 outputJson,
                 null,
-                current.version()
+                current.version() + 1,
+                null
         ));
     }
 
@@ -124,7 +129,8 @@ public final class PostgresWorkflowLifecycleListener
                 durationMillis,
                 current.outputJson(),
                 failureMessage,
-                current.version()
+                current.version() + 1,
+                null
         ));
     }
 
@@ -140,7 +146,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.durationMillis(),
                 current.outputJson(),
                 current.failureMessage(),
-                current.version()
+                current.version() + 1,
+                null
         ));
     }
 
@@ -158,7 +165,9 @@ public final class PostgresWorkflowLifecycleListener
                 current.startedAt(),
                 completedAt,
                 maxObservedConcurrency,
-                current.version()
+                current.version() + 1,
+                current.idempotencyKey(),
+                current.requestHash()
         ));
     }
 
@@ -176,14 +185,13 @@ public final class PostgresWorkflowLifecycleListener
                 current.startedAt(),
                 completedAt,
                 maxObservedConcurrency,
-                current.version()
+                current.version() + 1,
+                current.idempotencyKey(),
+                current.requestHash()
         ));
     }
 
-    private void updateTask(
-            String taskId,
-            TaskUpdater updater
-    ) {
+    private void updateTask(String taskId, TaskUpdater updater) {
         UUID taskExecutionId = context.taskExecutionId(taskId);
 
         try {
@@ -215,9 +223,7 @@ public final class PostgresWorkflowLifecycleListener
         }
     }
 
-    private void updateWorkflow(
-            WorkflowUpdater updater
-    ) {
+    private void updateWorkflow(WorkflowUpdater updater) {
         UUID workflowExecutionId = context.workflowExecutionId();
 
         try {
@@ -274,6 +280,7 @@ public final class PostgresWorkflowLifecycleListener
 
     public static final class OptimisticLockException
             extends RuntimeException {
+
         public OptimisticLockException(String message) {
             super(message);
         }
@@ -281,6 +288,7 @@ public final class PostgresWorkflowLifecycleListener
 
     public static final class LifecyclePersistenceException
             extends RuntimeException {
+
         public LifecyclePersistenceException(
                 String message,
                 Throwable cause

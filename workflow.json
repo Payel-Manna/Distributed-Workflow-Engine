@@ -1,0 +1,9 @@
+{
+  "workflowId": "day35-idempotency-test",
+  "tasks": [
+    {
+      "id": "task-a",
+      "dependencies": []
+    }
+  ]
+}

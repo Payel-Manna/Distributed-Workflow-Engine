@@ -30,4 +30,20 @@ public interface WorkflowExecutionRepository {
             WorkflowExecutionData execution,
             long expectedVersion
     ) throws SQLException;
+
+    /**
+     * Atomically inserts a workflow only if its idempotency key
+     * has not already been used.
+     *
+     * Returns true if inserted, false if the key already exists.
+     */
+    boolean insertIfAbsent(
+            Connection connection,
+            WorkflowExecutionData execution
+    ) throws SQLException;
+
+    Optional<WorkflowExecutionData> findByIdempotencyKey(
+            Connection connection,
+            String idempotencyKey
+    ) throws SQLException;
 }

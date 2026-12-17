@@ -12,12 +12,14 @@ import com.workflow.persistence.repository.TaskAttemptRepository;
 import com.workflow.persistence.repository.TaskExecutionRepository;
 import com.workflow.persistence.repository.WorkerLeaseRepository;
 import com.workflow.persistence.repository.WorkerRepository;
+import com.workflow.persistence.repository.WorkflowExecutionRepository;
 import com.workflow.persistence.repository.postgres.PostgresTaskAttemptRepository;
 import com.workflow.persistence.repository.postgres.PostgresTaskExecutionRepository;
 import com.workflow.persistence.repository.postgres.PostgresWorkerLeaseRepository;
 import com.workflow.persistence.repository.postgres.PostgresWorkerRepository;
 import com.workflow.persistence.repository.postgres.PostgresWorkflowExecutionRepository;
 import com.workflow.worker.model.Worker;
+import com.workflow.persistence.repository.WorkflowExecutionRepository;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,7 +51,7 @@ class TaskClaimServiceIntegrationTest {
     private TaskAttemptRepository taskAttemptRepository;
     private WorkerRepository workerRepository;
     private WorkerLeaseRepository workerLeaseRepository;
-
+    private WorkflowExecutionRepository workflowExecutionRepository;
     private WorkerLeaseService workerLeaseService;
     private TaskClaimService taskClaimService;
 
@@ -73,6 +75,9 @@ class TaskClaimServiceIntegrationTest {
 
         taskExecutionRepository =
                 new PostgresTaskExecutionRepository(connectionFactory);
+             
+        workflowExecutionRepository =
+        new PostgresWorkflowExecutionRepository(connectionFactory);       
 
         taskAttemptRepository =
                 new PostgresTaskAttemptRepository(connectionFactory);
@@ -94,7 +99,8 @@ class TaskClaimServiceIntegrationTest {
                 connectionFactory,
                 taskExecutionRepository,
                 taskAttemptRepository,
-                workerLeaseService
+                workerLeaseService,
+                workflowExecutionRepository
         );
     }
 
@@ -304,7 +310,8 @@ class TaskClaimServiceIntegrationTest {
                 connectionFactory,
                 taskExecutionRepository,
                 failingRepository,
-                workerLeaseService
+                workerLeaseService,
+                workflowExecutionRepository
         );
 
         assertThrows(
@@ -340,6 +347,32 @@ class TaskClaimServiceIntegrationTest {
                 ).isEmpty()
         );
     }
+    
+    @Test
+void shouldRecordMaximumConcurrencyAsOneForSingleClaim()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    Optional<TaskClaim> result =
+            taskClaimService.claimNextReadyTask(
+                    fixture.workerId(),
+                    now,
+                    LEASE_DURATION
+            );
+
+    assertTrue(result.isPresent());
+
+    WorkflowExecutionData workflow =
+            workflowExecutionRepository.findById(
+                    fixture.workflowExecutionId()
+            ).orElseThrow();
+
+    assertEquals(1, workflow.maxObservedConcurrency());
+}
+
 
     @Test
     void shouldAllowOnlyOneWorkerToClaimTheSameTask()
@@ -419,6 +452,153 @@ class TaskClaimServiceIntegrationTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+void shouldTrackMaximumConcurrencyAcrossMultipleTasks()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    UUID secondTaskId = createTaskForWorkflow(
+            fixture.workflowExecutionId(),
+            "task-second",
+            "READY"
+    );
+
+    UUID thirdTaskId = createTaskForWorkflow(
+            fixture.workflowExecutionId(),
+            "task-third",
+            "READY"
+    );
+
+    UUID secondWorkerId = createWorker(now);
+    UUID thirdWorkerId = createWorker(now);
+
+    assertTrue(taskClaimService.claimNextReadyTask(
+            fixture.workerId(), now, LEASE_DURATION
+    ).isPresent());
+
+    assertTrue(taskClaimService.claimNextReadyTask(
+            secondWorkerId, now, LEASE_DURATION
+    ).isPresent());
+
+    assertTrue(taskClaimService.claimNextReadyTask(
+            thirdWorkerId, now, LEASE_DURATION
+    ).isPresent());
+
+    WorkflowExecutionData workflow =
+            workflowExecutionRepository.findById(
+                    fixture.workflowExecutionId()
+            ).orElseThrow();
+
+    assertEquals(3, workflow.maxObservedConcurrency());
+
+    assertEquals(
+            "RUNNING",
+            taskExecutionRepository.findById(secondTaskId)
+                    .orElseThrow().status()
+    );
+
+    assertEquals(
+            "RUNNING",
+            taskExecutionRepository.findById(thirdTaskId)
+                    .orElseThrow().status()
+    );
+}
+
+@Test
+void shouldTrackMaximumConcurrencyForSimultaneousClaims()
+        throws Exception {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    createTaskForWorkflow(
+            fixture.workflowExecutionId(),
+            "task-parallel",
+            "READY"
+    );
+
+    UUID secondWorkerId = createWorker(now);
+
+    CountDownLatch startSignal = new CountDownLatch(1);
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+
+    try {
+        Future<Optional<TaskClaim>> firstFuture =
+                executor.submit(() -> {
+                    startSignal.await();
+
+                    return taskClaimService.claimNextReadyTask(
+                            fixture.workerId(),
+                            now,
+                            LEASE_DURATION
+                    );
+                });
+
+        Future<Optional<TaskClaim>> secondFuture =
+                executor.submit(() -> {
+                    startSignal.await();
+
+                    return taskClaimService.claimNextReadyTask(
+                            secondWorkerId,
+                            now,
+                            LEASE_DURATION
+                    );
+                });
+
+        startSignal.countDown();
+
+        Optional<TaskClaim> firstResult =
+                firstFuture.get(15, TimeUnit.SECONDS);
+
+        Optional<TaskClaim> secondResult =
+                secondFuture.get(15, TimeUnit.SECONDS);
+
+        assertTrue(firstResult.isPresent());
+        assertTrue(secondResult.isPresent());
+
+        WorkflowExecutionData workflow =
+                workflowExecutionRepository.findById(
+                        fixture.workflowExecutionId()
+                ).orElseThrow();
+
+        assertEquals(2, workflow.maxObservedConcurrency());
+
+    } finally {
+        executor.shutdownNow();
+    }
+}
+private UUID createTaskForWorkflow(
+        UUID workflowExecutionId,
+        String taskId,
+        String status
+) throws SQLException {
+
+    UUID taskExecutionId = UUID.randomUUID();
+
+    TaskExecutionData task = new TaskExecutionData(
+            taskExecutionId,
+            workflowExecutionId,
+            taskId,
+            status,
+            null,
+            null,
+            null,
+            "{}",
+            null,
+            0,
+            null
+    );
+
+    taskExecutionRepository.save(task);
+
+    return taskExecutionId;
+}
 
     private Fixture createFixture(
             String taskStatus,

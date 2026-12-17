@@ -27,6 +27,16 @@ public interface TaskExecutionRepository {
             Instant now
     ) throws SQLException;
 
+    Optional<TaskExecutionData> findNextEligibleReadyTask(
+        Connection connection,
+        Instant now
+) throws SQLException;
+Optional<TaskExecutionData> findNextEligibleReadyTaskForUpdate(
+        Connection connection,
+        Instant now,
+        UUID workflowExecutionId
+) throws SQLException;
+
     List<TaskExecutionData> findByWorkflowExecutionId(
             UUID workflowExecutionId
     ) throws SQLException;
@@ -49,6 +59,11 @@ public interface TaskExecutionRepository {
 
     long countEligibleReadyTasks(Instant now) throws SQLException;
 
+    int countRunningByWorkflowExecutionId(
+            Connection connection,
+            UUID workflowExecutionId
+    ) throws SQLException;
+
     int activateEligiblePendingTasks(
             Connection connection,
             UUID workflowExecutionId
@@ -61,9 +76,10 @@ public interface TaskExecutionRepository {
     ) throws SQLException;
 
     int blockDependentTasks(
-        Connection connection,
-        UUID workflowExecutionId,
-        String failedTaskId,
-        Instant completedAt
-) throws SQLException;
+            Connection connection,
+            UUID workflowExecutionId,
+            String failedTaskId,
+            Instant completedAt
+    ) throws SQLException;
+    
 }

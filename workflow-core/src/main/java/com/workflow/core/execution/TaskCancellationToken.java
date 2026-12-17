@@ -2,30 +2,38 @@
 package com.workflow.core.execution;
 
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Thread-safe cooperative cancellation signal for task handlers.
- */
 public final class TaskCancellationToken {
 
-    private final AtomicBoolean cancellationRequested =
-            new AtomicBoolean(false);
+    private final AtomicReference<String> cancellationReason =
+            new AtomicReference<>();
 
     public void cancel() {
-        cancellationRequested.set(true);
+        cancel("Task execution was cancelled");
+    }
+
+    public void cancel(String reason) {
+        String actualReason = reason == null || reason.isBlank()
+                ? "Task execution was cancelled"
+                : reason;
+
+        cancellationReason.compareAndSet(null, actualReason);
     }
 
     public boolean isCancellationRequested() {
-        return cancellationRequested.get();
+        return cancellationReason.get() != null;
+    }
+
+    public String cancellationReason() {
+        return cancellationReason.get();
     }
 
     public void throwIfCancellationRequested() {
-        if (isCancellationRequested()) {
-            throw new CancellationException(
-                    "Task execution was cancelled because its worker lost ownership"
-            );
+        String reason = cancellationReason.get();
+
+        if (reason != null) {
+            throw new CancellationException(reason);
         }
     }
 }
-

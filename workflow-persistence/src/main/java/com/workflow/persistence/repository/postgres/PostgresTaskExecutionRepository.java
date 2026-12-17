@@ -226,7 +226,110 @@ private static final String BLOCK_DEPENDENT_TASKS_SQL = """
           )
           AND task.status IN ('PENDING', 'READY')
         """;
-      
+
+        private static final String COUNT_RUNNING_BY_WORKFLOW_SQL = """
+        SELECT COUNT(*)
+        FROM task_executions
+        WHERE workflow_execution_id = ?
+          AND status = 'RUNNING'
+        """;
+
+      private static final String FIND_NEXT_ELIGIBLE_READY_TASK_CANDIDATE_SQL = """
+        SELECT
+            id,
+            workflow_execution_id,
+            task_id,
+            status,
+            started_at,
+            completed_at,
+            duration_ms,
+            output_json,
+            failure_message,
+            version,
+            next_retry_at
+        FROM task_executions
+        WHERE status = 'READY'
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY next_retry_at NULLS FIRST, id
+        LIMIT 1
+        """;
+
+        private static final String FIND_NEXT_ELIGIBLE_READY_TASK_FOR_WORKFLOW_SQL = """
+        SELECT
+            id,
+            workflow_execution_id,
+            task_id,
+            status,
+            started_at,
+            completed_at,
+            duration_ms,
+            output_json,
+            failure_message,
+            version,
+            next_retry_at
+        FROM task_executions
+        WHERE workflow_execution_id = ?
+          AND status = 'READY'
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY next_retry_at NULLS FIRST, id
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+        """;
+
+        @Override
+public Optional<TaskExecutionData> findNextEligibleReadyTaskForUpdate(
+        Connection connection,
+        Instant now,
+        UUID workflowExecutionId
+) throws SQLException {
+
+    Objects.requireNonNull(connection, "Connection cannot be null");
+    Objects.requireNonNull(now, "Current time cannot be null");
+    Objects.requireNonNull(workflowExecutionId, "Workflow ID cannot be null");
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_NEXT_ELIGIBLE_READY_TASK_FOR_WORKFLOW_SQL
+                 )) {
+
+        statement.setObject(1, workflowExecutionId);
+        setInstant(statement, 2, now);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                return Optional.empty();
+            }
+
+            return Optional.of(mapRow(resultSet));
+        }
+    }
+}
+        @Override
+public Optional<TaskExecutionData> findNextEligibleReadyTask(
+        Connection connection,
+        Instant now
+) throws SQLException {
+
+    Objects.requireNonNull(connection, "Connection cannot be null");
+    Objects.requireNonNull(now, "Current time cannot be null");
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_NEXT_ELIGIBLE_READY_TASK_CANDIDATE_SQL
+                 )) {
+
+        setInstant(statement, 1, now);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                return Optional.empty();
+            }
+
+            return Optional.of(mapRow(resultSet));
+        }
+    }
+}
+
         @Override
 public int blockDependentTasks(
         Connection connection,
@@ -350,6 +453,38 @@ public long countEligibleReadyTasks(Instant now) throws SQLException {
     }
 }
 
+@Override
+public int countRunningByWorkflowExecutionId(
+        Connection connection,
+        UUID workflowExecutionId
+) throws SQLException {
+
+    Objects.requireNonNull(connection, "Connection cannot be null");
+    Objects.requireNonNull(
+            workflowExecutionId,
+            "Workflow execution ID cannot be null"
+    );
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         COUNT_RUNNING_BY_WORKFLOW_SQL
+                 )) {
+
+        statement.setObject(1, workflowExecutionId);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+
+            if (!resultSet.next()) {
+                throw new SQLException(
+                        "Failed to count running tasks for workflow: "
+                                + workflowExecutionId
+                );
+            }
+
+            return resultSet.getInt(1);
+        }
+    }
+}
 
     @Override
     public void save(TaskExecutionData taskExecution) {

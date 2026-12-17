@@ -17,18 +17,51 @@ public class WorkerPollingService {
                 Objects.requireNonNull(taskClaimService);
     }
 
-    /**
-     * Performs one polling cycle for a worker.
-     *
-     * Returns a claimed task when eligible work is available.
-     * Returns Optional.empty() when no task is currently available.
-     */
     public Optional<TaskClaim> pollOnce(
             UUID workerId,
             Instant now,
             Duration leaseDuration
     ) throws SQLException {
 
+        validate(workerId, now, leaseDuration);
+
+        return taskClaimService.claimNextReadyTask(
+                workerId,
+                now,
+                leaseDuration
+        );
+    }
+
+    /**
+     * Polls only tasks belonging to the specified workflow.
+     */
+    public Optional<TaskClaim> pollOnce(
+            UUID workerId,
+            Instant now,
+            Duration leaseDuration,
+            UUID workflowExecutionId
+    ) throws SQLException {
+
+        validate(workerId, now, leaseDuration);
+
+        Objects.requireNonNull(
+                workflowExecutionId,
+                "Workflow execution ID cannot be null"
+        );
+
+        return taskClaimService.claimNextReadyTask(
+                workerId,
+                now,
+                leaseDuration,
+                workflowExecutionId
+        );
+    }
+
+    private static void validate(
+            UUID workerId,
+            Instant now,
+            Duration leaseDuration
+    ) {
         Objects.requireNonNull(workerId, "Worker ID cannot be null");
         Objects.requireNonNull(now, "Current time cannot be null");
         Objects.requireNonNull(
@@ -41,12 +74,5 @@ public class WorkerPollingService {
                     "Lease duration must be positive"
             );
         }
-
-        return taskClaimService.claimNextReadyTask(
-                workerId,
-                now,
-                leaseDuration
-        );
     }
 }
-

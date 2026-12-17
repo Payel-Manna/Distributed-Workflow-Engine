@@ -24,29 +24,64 @@ final class IntegrationTestCleanup {
             connection.setAutoCommit(false);
 
             try {
-                // Workflow deletion cascades to tasks, attempts,
-                // dependencies, and worker leases.
+                // 1. Delete leases belonging to test workflows.
                 try (PreparedStatement statement =
-                             connection.prepareStatement(
-                                     "DELETE FROM workflow_executions WHERE id = ?"
-                             )) {
+                             connection.prepareStatement("""
+                                 DELETE FROM worker_leases
+                                 WHERE task_execution_id IN (
+                                     SELECT id
+                                     FROM task_executions
+                                     WHERE workflow_execution_id = ?
+                                 )
+                                 """)) {
 
-                    for (UUID id : workflowExecutionIds) {
-                        statement.setObject(1, id);
+                    for (UUID workflowId : workflowExecutionIds) {
+                        statement.setObject(1, workflowId);
                         statement.addBatch();
                     }
 
                     statement.executeBatch();
                 }
 
-                // Delete workers only after their leases are removed.
+                // 2. Delete any remaining leases belonging to test workers.
                 try (PreparedStatement statement =
-                             connection.prepareStatement(
-                                     "DELETE FROM workers WHERE id = ?"
-                             )) {
+                             connection.prepareStatement("""
+                                 DELETE FROM worker_leases
+                                 WHERE worker_id = ?
+                                 """)) {
 
-                    for (UUID id : workerIds) {
-                        statement.setObject(1, id);
+                    for (UUID workerId : workerIds) {
+                        statement.setObject(1, workerId);
+                        statement.addBatch();
+                    }
+
+                    statement.executeBatch();
+                }
+
+                // 3. Delete workflows and their dependent records.
+                try (PreparedStatement statement =
+                             connection.prepareStatement("""
+                                 DELETE FROM workflow_executions
+                                 WHERE id = ?
+                                 """)) {
+
+                    for (UUID workflowId : workflowExecutionIds) {
+                        statement.setObject(1, workflowId);
+                        statement.addBatch();
+                    }
+
+                    statement.executeBatch();
+                }
+
+                // 4. Workers can now safely be deleted.
+                try (PreparedStatement statement =
+                             connection.prepareStatement("""
+                                 DELETE FROM workers
+                                 WHERE id = ?
+                                 """)) {
+
+                    for (UUID workerId : workerIds) {
+                        statement.setObject(1, workerId);
                         statement.addBatch();
                     }
 

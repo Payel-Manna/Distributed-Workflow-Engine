@@ -137,7 +137,8 @@ class WorkerExecutionLoopIntegrationTest {
 
         boolean executed = executionLoop.runOnce(
                 fixture.workerId(),
-                LEASE_DURATION
+                LEASE_DURATION,
+        fixture.workflowExecutionId()
         );
 
         assertFalse(executed);
@@ -173,9 +174,7 @@ void shouldExecuteAvailableTask() throws SQLException {
     assertEquals(1, beforeClaim.size());
     assertEquals("READY", beforeClaim.get(0).status());
 
-    System.out.println(
-            "[DEBUG] Task before claim: " + beforeClaim.get(0)
-    );
+
 
     // Verify the worker exists and is active.
     var worker = workerRepository.findById(fixture.workerId())
@@ -194,7 +193,8 @@ void shouldExecuteAvailableTask() throws SQLException {
 
     boolean executed = executionLoop.runOnce(
             fixture.workerId(),
-            LEASE_DURATION
+            LEASE_DURATION,
+             fixture.workflowExecutionId()
     );
 
     assertTrue(executed);
@@ -255,7 +255,16 @@ void shouldExecuteAvailableTask() throws SQLException {
                 fixture.workerId(),
                 LEASE_DURATION
         );
+        WorkflowExecutionData completedWorkflow =
+        workflowRepository.findById(
+                fixture.workflowExecutionId()
+        ).orElseThrow();
 
+assertEquals(
+        1,
+        completedWorkflow.maxObservedConcurrency(),
+        "Sequential execution should have maximum concurrency of 1"
+);
         assertTrue(firstExecution);
         assertTrue(secondExecution);
         assertFalse(thirdExecution);
@@ -481,6 +490,16 @@ void shouldAllowTwoWorkersToExecuteDifferentTasksConcurrently()
                 runningTasks.size(),
                 "Both tasks should be running concurrently"
         );
+        WorkflowExecutionData runningWorkflow =
+        workflowRepository.findById(
+                fixture.workflowExecutionId()
+        ).orElseThrow();
+
+assertEquals(
+        2,
+        runningWorkflow.maxObservedConcurrency(),
+        "Maximum concurrency should be 2 while both tasks are running"
+);
 
         Set<String> assignedWorkers = new HashSet<>();
 
@@ -517,6 +536,16 @@ void shouldAllowTwoWorkersToExecuteDifferentTasksConcurrently()
                         task -> "COMPLETED".equals(task.status())
                 )
         );
+        WorkflowExecutionData completedWorkflow =
+        workflowRepository.findById(
+                fixture.workflowExecutionId()
+        ).orElseThrow();
+
+assertEquals(
+        2,
+        completedWorkflow.maxObservedConcurrency(),
+        "Maximum concurrency must remain 2 after tasks complete"
+);
 
     } finally {
         releaseTasks.countDown();
@@ -599,11 +628,19 @@ void shouldDistributeTasksAcrossMultipleWorkersWithoutDuplicates()
 
     try {
         Future<Integer> workerAResult = executor.submit(
-                () -> drainQueue(workerA, fixture.workerId())
+        () -> drainQueue(
+                workerA,
+                fixture.workflowExecutionId(),
+                fixture.workerId()
+        )
         );
 
-        Future<Integer> workerBResult = executor.submit(
-                () -> drainQueue(workerB, workerBRecord.id())
+       Future<Integer> workerBResult = executor.submit(
+        () -> drainQueue(
+                workerB,
+                fixture.workflowExecutionId(),
+                workerBRecord.id()
+        )
         );
 
         int totalExecuted =
@@ -650,19 +687,6 @@ void shouldDistributeTasksAcrossMultipleWorkersWithoutDuplicates()
     }
 }
 
-private int drainQueue(
-        WorkerExecutionLoop loop,
-        UUID workerId
-) throws SQLException {
-
-    int executed = 0;
-
-    while (loop.runOnce(workerId, LEASE_DURATION)) {
-        executed++;
-    }
-
-    return executed;
-}
 
 @Test
 void shouldContinueProcessingWhenOneTaskFails()
@@ -721,12 +745,20 @@ void shouldContinueProcessingWhenOneTaskFails()
 
     try {
         Future<Integer> first = executor.submit(
-                () -> drainQueue(workerA, fixture.workerId())
-        );
+        () -> drainQueue(
+                workerA,
+                fixture.workflowExecutionId(),
+                fixture.workerId()
+        )
+);
 
-        Future<Integer> second = executor.submit(
-                () -> drainQueue(workerB, workerBRecord.id())
-        );
+Future<Integer> second = executor.submit(
+        () -> drainQueue(
+                workerB,
+                fixture.workflowExecutionId(),
+                workerBRecord.id()
+        )
+);
 
         first.get(30, TimeUnit.SECONDS);
         second.get(30, TimeUnit.SECONDS);
@@ -823,8 +855,12 @@ void shouldProcessLargeQueueWithFourConcurrentWorkers()
             WorkerExecutionLoop loop = executionLoop;
 
             futures.add(executor.submit(
-                    () -> drainQueue(loop, worker.id())
-            ));
+        () -> drainQueue(
+                loop,
+                fixture.workflowExecutionId(),
+                worker.id()
+        )
+));
         }
 
         int totalExecuted = 0;
@@ -861,6 +897,425 @@ void shouldProcessLargeQueueWithFourConcurrentWorkers()
 }
 
 
+@Test
+void shouldBlockDependentTasksWhenPrerequisiteFails()
+        throws Exception {
+
+    Instant now = now();
+
+    UUID workflowExecutionId = UUID.randomUUID();
+
+    // A -> B, while C is independent.
+    WorkflowDefinition definition = new WorkflowDefinition(
+            "failure-propagation-test",
+            List.of(
+                    new TaskDefinition("task-a", List.of()),
+                    new TaskDefinition("task-b", List.of("task-a")),
+                    new TaskDefinition("task-c", List.of())
+            )
+    );
+
+    String definitionJson =
+            new WorkflowDefinitionSerializer(objectMapper)
+                    .serialize(definition);
+
+    WorkflowExecutionData workflow =
+            new WorkflowExecutionData(
+                    workflowExecutionId,
+                    definition.workflowId(),
+                    "RUNNING",
+                    definitionJson,
+                    now,
+                    now,
+                    null,
+                    0,
+                    0
+            );
+
+    workflowRepository.save(workflow);
+    createdWorkflowIds.add(workflowExecutionId);
+
+    TaskExecutionData taskA = new TaskExecutionData(
+            UUID.randomUUID(),
+            workflowExecutionId,
+            "task-a",
+            "READY",
+            null,
+            null,
+            null,
+            "{}",
+            null,
+            0,
+            null
+    );
+
+    TaskExecutionData taskB = new TaskExecutionData(
+            UUID.randomUUID(),
+            workflowExecutionId,
+            "task-b",
+            "PENDING",
+            null,
+            null,
+            null,
+            "{}",
+            null,
+            0,
+            null
+    );
+
+    TaskExecutionData taskC = new TaskExecutionData(
+            UUID.randomUUID(),
+            workflowExecutionId,
+            "task-c",
+            "READY",
+            null,
+            null,
+            null,
+            "{}",
+            null,
+            0,
+            null
+    );
+
+    taskRepository.save(taskA);
+    taskRepository.save(taskB);
+    taskRepository.save(taskC);
+
+    // Persist the dependency: task-b depends on task-a.
+    try (var connection = connectionFactory.getConnection();
+         var statement = connection.prepareStatement("""
+                 INSERT INTO task_dependencies (
+                     workflow_execution_id,
+                     task_id,
+                     depends_on_task_id
+                 )
+                 VALUES (?, ?, ?)
+                 """)) {
+
+        statement.setObject(1, workflowExecutionId);
+        statement.setString(2, "task-b");
+        statement.setString(3, "task-a");
+
+        statement.executeUpdate();
+    }
+
+    Map<String, AtomicInteger> executions =
+            new ConcurrentHashMap<>();
+
+    Map<String, TaskHandler> handlers = Map.of(
+            "task-a",
+            context -> {
+                executions.computeIfAbsent(
+                        "task-a",
+                        ignored -> new AtomicInteger()
+                ).incrementAndGet();
+
+                throw new IllegalStateException(
+                        "Simulated prerequisite failure"
+                );
+            },
+
+            "task-b",
+            context -> {
+                executions.computeIfAbsent(
+                        "task-b",
+                        ignored -> new AtomicInteger()
+                ).incrementAndGet();
+
+                return TaskResult.of(
+                        Map.of("result", "should-not-execute")
+                );
+            },
+
+            "task-c",
+            context -> {
+                executions.computeIfAbsent(
+                        "task-c",
+                        ignored -> new AtomicInteger()
+                ).incrementAndGet();
+
+                return TaskResult.of(
+                        Map.of("result", "independent-task-completed")
+                );
+            }
+    );
+
+    createExecutionLoop(handlers);
+
+    WorkerExecutionLoop workerA = executionLoop;
+
+    Worker secondWorker = registryService.register(
+            "failure-propagation-worker-" + UUID.randomUUID(),
+            "localhost"
+    );
+
+    createdWorkerIds.add(secondWorker.id());
+
+    createExecutionLoop(handlers);
+
+    WorkerExecutionLoop workerB = executionLoop;
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    UUID firstWorkerId = registryService.register(
+        "failure-propagation-first-" + UUID.randomUUID(),
+        "localhost"
+).id();
+
+createdWorkerIds.add(firstWorkerId);
+
+    try {
+
+        Future<Integer> first = executor.submit(
+                () -> drainQueue(
+                        workerA,
+                        workflowExecutionId,
+                        firstWorkerId
+                )
+        );
+
+        Future<Integer> second = executor.submit(
+                () -> drainQueue(
+                        workerB,
+                        workflowExecutionId,
+                        secondWorker.id()
+                )
+        );
+
+        first.get(30, TimeUnit.SECONDS);
+        second.get(30, TimeUnit.SECONDS);
+
+        List<TaskExecutionData> persisted =
+                taskRepository.findByWorkflowExecutionId(
+                        workflowExecutionId
+                );
+
+        assertEquals(3, persisted.size());
+
+        TaskExecutionData persistedA = persisted.stream()
+                .filter(task -> task.taskId().equals("task-a"))
+                .findFirst()
+                .orElseThrow();
+
+        TaskExecutionData persistedB = persisted.stream()
+                .filter(task -> task.taskId().equals("task-b"))
+                .findFirst()
+                .orElseThrow();
+
+        TaskExecutionData persistedC = persisted.stream()
+                .filter(task -> task.taskId().equals("task-c"))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("FAILED", persistedA.status());
+        assertEquals("BLOCKED", persistedB.status());
+        assertEquals("COMPLETED", persistedC.status());
+
+        assertEquals(1, executions.get("task-a").get());
+        assertFalse(
+                executions.containsKey("task-b"),
+                "A dependent task must not execute after its prerequisite fails"
+        );
+        assertEquals(1, executions.get("task-c").get());
+
+        assertEquals(
+                1,
+                attemptRepository.findByTaskExecutionId(persistedA.id())
+                        .size()
+        );
+
+        assertTrue(
+                attemptRepository.findByTaskExecutionId(persistedB.id())
+                        .isEmpty(),
+                "A blocked task must not have an execution attempt"
+        );
+
+        assertEquals(
+                1,
+                attemptRepository.findByTaskExecutionId(persistedC.id())
+                        .size()
+        );
+
+        WorkflowExecutionData finalWorkflow =
+                workflowRepository.findById(workflowExecutionId)
+                        .orElseThrow();
+
+        assertEquals("FAILED", finalWorkflow.status());
+
+    } finally {
+        executor.shutdownNow();
+        executor.awaitTermination(10, TimeUnit.SECONDS);
+    }
+}
+    
+
+@Test
+void shouldCancelRunningTaskCooperativelyAndFinalizeWorkflow()
+        throws Exception {
+
+    Instant now = now();
+
+    Fixture fixture = createFixture(
+            List.of("task-1", "task-2"),
+            now
+    );
+
+    // Ensure task-1 is the only task the worker can claim.
+    try (var connection = connectionFactory.getConnection();
+         var statement = connection.prepareStatement("""
+                 UPDATE task_executions
+                 SET status = 'PENDING'
+                 WHERE workflow_execution_id = ?
+                   AND task_id = 'task-2'
+                 """)) {
+
+        statement.setObject(1, fixture.workflowExecutionId());
+
+        assertEquals(
+                1,
+                statement.executeUpdate(),
+                "Exactly one task should be changed to PENDING"
+        );
+    }
+
+    CountDownLatch taskStarted = new CountDownLatch(1);
+    AtomicInteger taskExecutions = new AtomicInteger();
+    CountDownLatch cancellationObserved = new CountDownLatch(1);
+
+    Map<String, TaskHandler> handlers = Map.of(
+            
+"task-1",
+context -> {
+    taskExecutions.incrementAndGet();
+    taskStarted.countDown();
+
+    while (true) {
+        if (context.isCancellationRequested()) {
+            cancellationObserved.countDown();
+            context.throwIfCancellationRequested();
+        }
+
+        Thread.sleep(10);
+    }
+},
+
+             
+
+            "task-2",
+            context -> {
+                taskExecutions.incrementAndGet();
+
+                return TaskResult.of(
+                        Map.of("result", "should-not-execute")
+                );
+            }
+    );
+
+    createExecutionLoop(handlers);
+
+    WorkerExecutionLoop loop = executionLoop;
+
+    WorkflowCancellationService cancellationService =
+            new WorkflowCancellationService(
+                    connectionFactory,
+                    workflowRepository,
+                    taskRepository
+            );
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+
+    try {
+        Future<Boolean> execution = executor.submit(
+                () -> loop.runOnce(
+                        fixture.workerId(),
+                        LEASE_DURATION,
+                        fixture.workflowExecutionId()
+                )
+        );
+
+        assertTrue(
+                taskStarted.await(5, TimeUnit.SECONDS),
+                "The worker should start task-1"
+        );
+
+        // Verify task-1 is genuinely running before cancellation.
+        List<TaskExecutionData> beforeCancellation =
+                taskRepository.findByWorkflowExecutionId(
+                        fixture.workflowExecutionId()
+                );
+
+        TaskExecutionData runningTask = beforeCancellation.stream()
+                .filter(task -> task.taskId().equals("task-1"))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("RUNNING", runningTask.status());
+
+        // Request workflow cancellation.
+        WorkflowCancellationService.CancellationResult cancellationResult =
+                cancellationService.cancel(
+                        fixture.workflowExecutionId()
+                );
+
+        assertEquals("CANCELLING", cancellationResult.status());
+
+        // Verify the handler observes cancellation.
+        assertTrue(
+                cancellationObserved.await(5, TimeUnit.SECONDS),
+                "The running handler never received the cancellation signal"
+        );
+
+        // Verify worker persistence and cleanup.
+        assertTrue(
+                execution.get(10, TimeUnit.SECONDS),
+                "The worker received cancellation but did not finish processing"
+        );
+
+        List<TaskExecutionData> finalTasks =
+                taskRepository.findByWorkflowExecutionId(
+                        fixture.workflowExecutionId()
+                );
+
+        TaskExecutionData task1 = finalTasks.stream()
+                .filter(task -> task.taskId().equals("task-1"))
+                .findFirst()
+                .orElseThrow();
+
+        TaskExecutionData task2 = finalTasks.stream()
+                .filter(task -> task.taskId().equals("task-2"))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("CANCELLED", task1.status());
+        assertEquals("CANCELLED", task2.status());
+
+        assertEquals(
+                1,
+                taskExecutions.get(),
+                "Only the already-running task should execute"
+        );
+
+        var attempts =
+                attemptRepository.findByTaskExecutionId(task1.id());
+
+        assertEquals(1, attempts.size());
+        assertEquals("CANCELLED", attempts.get(0).status());
+
+        WorkflowExecutionData finalWorkflow =
+                workflowRepository.findById(
+                        fixture.workflowExecutionId()
+                ).orElseThrow();
+
+        assertEquals("CANCELLED", finalWorkflow.status());
+        assertNotNull(finalWorkflow.completedAt());
+
+    } finally {
+        executor.shutdownNow();
+        executor.awaitTermination(10, TimeUnit.SECONDS);
+    }
+}
+
+
+
     private void createExecutionLoop(
             Map<String, TaskHandler> handlers
     ) {
@@ -876,7 +1331,8 @@ void shouldProcessLargeQueueWithFourConcurrentWorkers()
                 connectionFactory,
                 taskRepository,
                 attemptRepository,
-                leaseService
+                leaseService,
+                  workflowRepository
         );
 
         WorkerPollingService pollingService =
@@ -1003,4 +1459,49 @@ void shouldProcessLargeQueueWithFourConcurrentWorkers()
             UUID workflowExecutionId,
             UUID workerId
     ) {}
+    
+    private int drainQueue(
+        WorkerExecutionLoop loop,
+        UUID workflowExecutionId,
+        UUID workerId
+) throws Exception {
+
+    int executed = 0;
+
+    long deadline = System.nanoTime()
+            + TimeUnit.SECONDS.toNanos(30);
+
+    while (System.nanoTime() < deadline) {
+
+        if (loop.runOnce(workerId, LEASE_DURATION, workflowExecutionId)) {
+            executed++;
+            continue;
+        }
+
+        // No task was claimable at this instant.
+        // Another worker may currently be executing a task.
+        List<TaskExecutionData> tasks =
+                taskRepository.findByWorkflowExecutionId(
+                        workflowExecutionId
+                );
+
+        boolean allTerminal = !tasks.isEmpty()
+                && tasks.stream().allMatch(task ->
+                        "COMPLETED".equals(task.status())
+                                || "FAILED".equals(task.status())
+                                || "BLOCKED".equals(task.status())
+                );
+
+        if (allTerminal) {
+            return executed;
+        }
+
+        // Allow other workers to finish or release their tasks.
+        Thread.sleep(10);
+    }
+
+    throw new AssertionError(
+            "Timed out waiting for workflow tasks to become terminal"
+    );
+}
 }

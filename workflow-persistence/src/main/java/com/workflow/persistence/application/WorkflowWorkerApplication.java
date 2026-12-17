@@ -98,7 +98,8 @@ public final class WorkflowWorkerApplication {
                         connectionFactory,
                         taskRepository,
                         attemptRepository,
-                        leaseService
+                        leaseService,
+                        workflowRepository
                 );
 
         WorkerPollingService pollingService =

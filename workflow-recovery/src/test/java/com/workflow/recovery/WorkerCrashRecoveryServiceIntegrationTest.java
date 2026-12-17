@@ -605,6 +605,190 @@ void shouldContinueRecoveringOtherLeasesWhenOneLeaseFails() throws Exception {
     );
 }
 
+    
+@Test
+void shouldCancelAbandonedTaskWhenWorkflowIsCancelling() throws Exception {
+
+    Fixture fixture = createRunningTaskFixture(3, 1);
+
+    // Simulate a cancellation request after the worker has started.
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement = connection.prepareStatement("""
+                 UPDATE workflow_executions
+                 SET status = 'CANCELLING'
+                 WHERE id = (
+                     SELECT workflow_execution_id
+                     FROM task_executions
+                     WHERE id = ?
+                 )
+                 """)) {
+
+        statement.setObject(1, fixture.taskExecutionId());
+        assertEquals(1, statement.executeUpdate());
+    }
+
+    Instant recoveryTime = fixture.now().plusSeconds(6);
+
+    WorkerCrashRecoveryService.RecoverySummary summary =
+            recoveryService.recoverExpiredLeases(recoveryTime);
+
+    assertEquals(1, summary.discoveredLeases());
+    assertEquals(1, summary.recoveredLeases());
+    assertEquals(0, summary.retriedTasks());
+    assertEquals(0, summary.failedTasks());
+    assertEquals(0, summary.recoveryErrors());
+
+    TaskExecutionData task = taskRepository
+            .findById(fixture.taskExecutionId())
+            .orElseThrow();
+
+    assertEquals("CANCELLED", task.status());
+    assertNotNull(task.completedAt());
+    assertNull(task.nextRetryAt());
+    assertEquals(
+            "Workflow cancellation requested; worker lease expired",
+            task.failureMessage()
+    );
+
+    List<TaskAttemptData> attempts =
+            attemptRepository.findByTaskExecutionId(
+                    fixture.taskExecutionId()
+            );
+
+    assertEquals(1, attempts.size());
+    assertEquals("CANCELLED", attempts.get(0).status());
+    assertNotNull(attempts.get(0).completedAt());
+
+    WorkerLeaseDataAssertions.assertExpired(
+            leaseRepository,
+            fixture.leaseId()
+    );
+
+    WorkflowExecutionData workflow = workflowRepository
+            .findById(task.workflowExecutionId())
+            .orElseThrow();
+
+    assertEquals("CANCELLED", workflow.status());
+    assertNotNull(workflow.completedAt());
+}
+
+
+@Test
+void shouldFinalizeCancellationOnlyAfterAllRunningTasksAreRecovered()
+        throws Exception {
+
+    MultiTaskCancellationFixture fixture =
+            createCancellingWorkflowWithRunningTasks(2);
+
+    Instant recoveryTime = fixture.now().plusSeconds(6);
+    // Keep the second lease unexpired during the first recovery.
+try (Connection connection = connectionFactory.getConnection();
+     PreparedStatement statement = connection.prepareStatement("""
+             UPDATE worker_leases
+             SET expires_at = ?
+             WHERE id = ?
+             """)) {
+
+    statement.setObject(
+            1,
+            java.sql.Timestamp.from(recoveryTime.plusSeconds(30))
+    );
+    statement.setObject(2, fixture.tasks().get(1).leaseId());
+
+    assertEquals(1, statement.executeUpdate());
+}
+
+    // Recover the first expired lease.
+    WorkerCrashRecoveryService.RecoverySummary firstSummary =
+            recoveryService.recoverExpiredLeases(recoveryTime);
+
+    assertEquals(1, firstSummary.recoveredLeases());
+    assertEquals(0, firstSummary.retriedTasks());
+    assertEquals(0, firstSummary.failedTasks());
+    assertEquals(0, firstSummary.recoveryErrors());
+
+    WorkflowExecutionData workflowAfterFirstRecovery =
+            workflowRepository.findById(fixture.workflowExecutionId())
+                    .orElseThrow();
+
+    // The second task is still RUNNING, so cancellation is not finalized.
+    assertEquals("CANCELLING", workflowAfterFirstRecovery.status());
+    assertNull(workflowAfterFirstRecovery.completedAt());
+
+   
+long cancelledAfterFirstRecovery = 0;
+
+for (TaskFixture taskFixture : fixture.tasks()) {
+    TaskExecutionData task = taskRepository
+            .findById(taskFixture.taskExecutionId())
+            .orElseThrow();
+
+    if ("CANCELLED".equals(task.status())) {
+        cancelledAfterFirstRecovery++;
+    }
+}
+
+assertEquals(1, cancelledAfterFirstRecovery);
+
+// Now expire the second lease so the next recovery can process it.
+try (Connection connection = connectionFactory.getConnection();
+     PreparedStatement statement = connection.prepareStatement("""
+             UPDATE worker_leases
+             SET expires_at = ?
+             WHERE id = ?
+             """)) {
+
+    statement.setObject(
+            1,
+            java.sql.Timestamp.from(recoveryTime.minusSeconds(1))
+    );
+    statement.setObject(2, fixture.tasks().get(1).leaseId());
+
+    assertEquals(1, statement.executeUpdate());
+}
+
+    // Recover the remaining expired lease.
+    WorkerCrashRecoveryService.RecoverySummary secondSummary =
+            recoveryService.recoverExpiredLeases(recoveryTime);
+
+    assertEquals(1, secondSummary.recoveredLeases());
+    assertEquals(0, secondSummary.retriedTasks());
+    assertEquals(0, secondSummary.failedTasks());
+    assertEquals(0, secondSummary.recoveryErrors());
+
+    WorkflowExecutionData finalWorkflow =
+            workflowRepository.findById(fixture.workflowExecutionId())
+                    .orElseThrow();
+
+    assertEquals("CANCELLED", finalWorkflow.status());
+    assertNotNull(finalWorkflow.completedAt());
+
+    for (TaskFixture taskFixture : fixture.tasks()) {
+
+        TaskExecutionData task = taskRepository
+                .findById(taskFixture.taskExecutionId())
+                .orElseThrow();
+
+        assertEquals("CANCELLED", task.status());
+        assertNotNull(task.completedAt());
+        assertNull(task.nextRetryAt());
+
+        List<TaskAttemptData> attempts =
+                attemptRepository.findByTaskExecutionId(
+                        taskFixture.taskExecutionId()
+                );
+
+        assertEquals(1, attempts.size());
+        assertEquals("CANCELLED", attempts.get(0).status());
+
+        WorkerLeaseDataAssertions.assertExpired(
+                leaseRepository,
+                taskFixture.leaseId()
+        );
+    }
+}
+
+
     // --------------------------------------------------
     // TEST FIXTURE
     // --------------------------------------------------
@@ -722,6 +906,142 @@ WorkerLease lease = leaseService.acquire(
                 now
         );
     }
+
+
+private MultiTaskCancellationFixture createCancellingWorkflowWithRunningTasks(
+        int taskCount
+) throws Exception {
+
+    if (taskCount < 1) {
+        throw new IllegalArgumentException("taskCount must be positive");
+    }
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    UUID workflowExecutionId = UUID.randomUUID();
+    workflowExecutionIds.add(workflowExecutionId);
+
+    String workflowId = "cancelling-recovery-" + UUID.randomUUID();
+
+    RetryPolicy retryPolicy = RetryPolicy.exponentialBackoff(
+            3,
+            1000,
+            2.0,
+            10000
+    );
+
+    List<TaskDefinition> definitions = new java.util.ArrayList<>();
+
+    for (int i = 1; i <= taskCount; i++) {
+        definitions.add(new TaskDefinition(
+                "process-payment-" + i,
+                List.of(),
+                retryPolicy
+        ));
+    }
+
+    WorkflowDefinition definition =
+            new WorkflowDefinition(workflowId, definitions);
+
+    WorkflowDefinitionSerializer serializer =
+            new WorkflowDefinitionSerializer(new ObjectMapper());
+
+    WorkflowExecutionData workflow = new WorkflowExecutionData(
+            workflowExecutionId,
+            workflowId,
+            "CANCELLING",
+            serializer.serialize(definition),
+            now,
+            now,
+            null,
+            taskCount,
+            0
+    );
+
+    workflowRepository.save(workflow);
+
+    List<TaskFixture> taskFixtures = new java.util.ArrayList<>();
+
+    for (int i = 1; i <= taskCount; i++) {
+
+        String taskId = "process-payment-" + i;
+        UUID taskExecutionId = UUID.randomUUID();
+
+        Instant attemptStartedAt = now.plusSeconds(1);
+
+        TaskExecutionData task = new TaskExecutionData(
+                taskExecutionId,
+                workflowExecutionId,
+                taskId,
+                "RUNNING",
+                attemptStartedAt,
+                null,
+                null,
+                "{}",
+                null,
+                0,
+                null
+        );
+
+        taskRepository.save(task);
+
+        Worker worker = Worker.register(
+                "recovery-worker-" + UUID.randomUUID(),
+                "localhost",
+                now
+        );
+
+        workerRepository.save(WorkerMapper.toData(worker));
+        workerIds.add(worker.id());
+
+        WorkerLease lease = leaseService.acquire(
+                taskExecutionId,
+                worker.id(),
+                now,
+                Duration.ofSeconds(5)
+        );
+
+        TaskAttemptData attempt = new TaskAttemptData(
+                UUID.randomUUID(),
+                taskExecutionId,
+                1,
+                "RUNNING",
+                worker.id().toString(),
+                attemptStartedAt,
+                null,
+                null,
+                null
+        );
+
+        attemptRepository.save(attempt);
+
+        taskFixtures.add(new TaskFixture(
+                taskExecutionId,
+                lease.id()
+        ));
+    }
+
+    return new MultiTaskCancellationFixture(
+            workflowExecutionId,
+            now,
+            List.copyOf(taskFixtures)
+    );
+}
+
+private record TaskFixture(
+        UUID taskExecutionId,
+        UUID leaseId
+) {
+}
+
+private record MultiTaskCancellationFixture(
+        UUID workflowExecutionId,
+        Instant now,
+        List<TaskFixture> tasks
+) {
+}
+
+
 
     private record Fixture(
             UUID taskExecutionId,

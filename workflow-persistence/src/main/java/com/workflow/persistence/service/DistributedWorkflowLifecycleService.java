@@ -26,11 +26,6 @@ public final class DistributedWorkflowLifecycleService {
         this.taskRepository = Objects.requireNonNull(taskRepository);
     }
 
-    /**
-     * Called inside the same transaction that persists a task outcome.
-     *
-     * The workflow row lock serializes lifecycle decisions across workers.
-     */
     public void afterTaskOutcome(
             Connection connection,
             UUID workflowExecutionId,
@@ -43,7 +38,6 @@ public final class DistributedWorkflowLifecycleService {
         Objects.requireNonNull(updatedTask);
         Objects.requireNonNull(now);
 
-        // Serialize all lifecycle decisions for this workflow.
         WorkflowExecutionData workflow =
                 workflowRepository.findByIdForUpdate(
                         connection,
@@ -55,28 +49,8 @@ public final class DistributedWorkflowLifecycleService {
                         )
                 );
 
-        // Do not modify a workflow that has already reached a terminal state.
-        if (isTerminal(workflow.status())) {
+        if (isTerminalWorkflow(workflow.status())) {
             return;
-        }
-
-        if ("FAILED".equals(updatedTask.status())) {
-
-            // Only block tasks that depend on this failed task.
-            taskRepository.blockDependentTasks(
-                    connection,
-                    workflowExecutionId,
-                    updatedTask.taskId(),
-                    now
-            );
-
-        } else if ("COMPLETED".equals(updatedTask.status())) {
-
-            // A completed task may unlock its downstream tasks.
-            taskRepository.activateEligiblePendingTasks(
-                    connection,
-                    workflowExecutionId
-            );
         }
 
         List<TaskExecutionData> tasks =
@@ -87,15 +61,55 @@ public final class DistributedWorkflowLifecycleService {
 
         if (tasks.isEmpty()) {
             throw new SQLException(
-                    "Workflow has no task executions: "
-                            + workflowExecutionId
+                    "Workflow has no task executions: " + workflowExecutionId
             );
         }
 
-        boolean allTerminal = tasks.stream()
-                .allMatch(task -> isTerminal(task.status()));
+        /*
+         * Cancellation takes precedence over normal DAG lifecycle handling.
+         * Never activate dependants or propagate ordinary failure while
+         * cancellation is in progress.
+         */
+        if ("CANCELLING".equals(workflow.status())) {
 
-        // Other independent tasks may still be RUNNING or READY.
+            boolean hasRunningTasks = tasks.stream()
+                    .anyMatch(task -> "RUNNING".equals(task.status()));
+
+            if (!hasRunningTasks) {
+                updateWorkflow(
+                        connection,
+                        workflow,
+                        "CANCELLED",
+                        now
+                );
+            }
+
+            return;
+        }
+
+        if ("FAILED".equals(updatedTask.status())) {
+            taskRepository.blockDependentTasks(
+                    connection,
+                    workflowExecutionId,
+                    updatedTask.taskId(),
+                    now
+            );
+
+        } else if ("COMPLETED".equals(updatedTask.status())) {
+            taskRepository.activateEligiblePendingTasks(
+                    connection,
+                    workflowExecutionId
+            );
+        }
+
+        tasks = taskRepository.findByWorkflowExecutionId(
+                connection,
+                workflowExecutionId
+        );
+
+        boolean allTerminal = tasks.stream()
+                .allMatch(task -> isTerminalTask(task.status()));
+
         if (!allTerminal) {
             return;
         }
@@ -116,10 +130,17 @@ public final class DistributedWorkflowLifecycleService {
         );
     }
 
-    private boolean isTerminal(String status) {
+    private boolean isTerminalWorkflow(String status) {
         return "COMPLETED".equals(status)
                 || "FAILED".equals(status)
-                || "BLOCKED".equals(status);
+                || "CANCELLED".equals(status);
+    }
+
+    private boolean isTerminalTask(String status) {
+        return "COMPLETED".equals(status)
+                || "FAILED".equals(status)
+                || "BLOCKED".equals(status)
+                || "CANCELLED".equals(status);
     }
 
     private void updateWorkflow(
@@ -141,7 +162,9 @@ public final class DistributedWorkflowLifecycleService {
                                 : current.startedAt(),
                         completedAt,
                         current.maxObservedConcurrency(),
-                        current.version() + 1
+                        current.version() + 1,
+                        current.idempotencyKey(),
+                        current.requestHash()
                 );
 
         boolean success = workflowRepository.update(
@@ -152,8 +175,7 @@ public final class DistributedWorkflowLifecycleService {
 
         if (!success) {
             throw new SQLException(
-                    "Concurrent workflow update detected: "
-                            + current.id()
+                    "Concurrent workflow update detected: " + current.id()
             );
         }
     }

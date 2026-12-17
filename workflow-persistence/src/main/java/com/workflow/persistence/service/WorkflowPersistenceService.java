@@ -15,16 +15,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 public final class WorkflowPersistenceService {
 
     private final DatabaseConnectionFactory connectionFactory;
-
     private final PostgresWorkflowExecutionRepository workflowRepository;
-
     private final PostgresTaskExecutionRepository taskRepository;
-
     private final PostgresTaskDependencyRepository dependencyRepository;
 
     public WorkflowPersistenceService(
@@ -33,43 +31,162 @@ public final class WorkflowPersistenceService {
             PostgresTaskExecutionRepository taskRepository,
             PostgresTaskDependencyRepository dependencyRepository
     ) {
-        this.connectionFactory =
-                Objects.requireNonNull(connectionFactory);
-
-        this.workflowRepository =
-                Objects.requireNonNull(workflowRepository);
-
-        this.taskRepository =
-                Objects.requireNonNull(taskRepository);
-
-        this.dependencyRepository =
-                Objects.requireNonNull(dependencyRepository);
+        this.connectionFactory = Objects.requireNonNull(connectionFactory);
+        this.workflowRepository = Objects.requireNonNull(workflowRepository);
+        this.taskRepository = Objects.requireNonNull(taskRepository);
+        this.dependencyRepository = Objects.requireNonNull(dependencyRepository);
     }
 
-    /**
-     * Persists a workflow execution, its tasks, and its dependencies
-     * atomically using one PostgreSQL transaction.
-     *
-     * Returns a context containing the database UUID associated
-     * with each task ID.
-     *
-     * The context is returned only after the transaction commits.
-     */
     public WorkflowPersistenceContext saveWorkflow(
             WorkflowExecutionData workflow,
             List<TaskExecutionData> tasks,
             List<TaskDependencyData> dependencies
     ) throws SQLException {
 
-        validateInput(workflow, tasks, dependencies);
+        Map<String, UUID> taskExecutionIds =
+                validateAndBuildTaskMap(workflow, tasks, dependencies);
 
-        /*
-         * Build the task ID -> database execution UUID mapping.
-         * Duplicate task IDs are rejected before touching the database.
-         */
+        try (Connection connection = connectionFactory.getConnection()) {
+            connection.setAutoCommit(false);
+
+            try {
+                workflowRepository.save(connection, workflow);
+
+                saveTasksAndDependencies(
+                        connection,
+                        workflow,
+                        tasks,
+                        dependencies
+                );
+
+                connection.commit();
+
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        }
+
+        return new WorkflowPersistenceContext(
+                workflow.id(),
+                taskExecutionIds
+        );
+    }
+
+    /**
+     * Persists a workflow idempotently.
+     *
+     * The workflow insert, task inserts, dependency inserts, and
+     * idempotency key are committed as one transaction.
+     *
+     * If the key already exists, returns the existing workflow without
+     * creating any additional task or dependency rows.
+     */
+    public IdempotentSaveResult saveWorkflowIdempotently(
+            WorkflowExecutionData workflow,
+            List<TaskExecutionData> tasks,
+            List<TaskDependencyData> dependencies
+    ) throws SQLException {
+
+        if (workflow.idempotencyKey() == null) {
+            throw new IllegalArgumentException(
+                    "An idempotency key is required"
+            );
+        }
+
+        Map<String, UUID> taskExecutionIds =
+                validateAndBuildTaskMap(workflow, tasks, dependencies);
+
+        try (Connection connection = connectionFactory.getConnection()) {
+            connection.setAutoCommit(false);
+
+            try {
+                boolean inserted = workflowRepository.insertIfAbsent(
+                        connection,
+                        workflow
+                );
+
+                if (!inserted) {
+                    Optional<WorkflowExecutionData> existing =
+                            workflowRepository.findByIdempotencyKey(
+                                    connection,
+                                    workflow.idempotencyKey()
+                            );
+
+                    WorkflowExecutionData existingWorkflow =
+                            existing.orElseThrow(() ->
+                                    new SQLException(
+                                            "Idempotency key conflict occurred, "
+                                                    + "but the existing workflow could not be found"
+                                    )
+                            );
+
+                    connection.commit();
+
+                    return new IdempotentSaveResult(
+                            existingWorkflow,
+                            false
+                    );
+                }
+
+                saveTasksAndDependencies(
+                        connection,
+                        workflow,
+                        tasks,
+                        dependencies
+                );
+
+                connection.commit();
+
+                return new IdempotentSaveResult(workflow, true);
+
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        }
+    }
+
+    private void saveTasksAndDependencies(
+            Connection connection,
+            WorkflowExecutionData workflow,
+            List<TaskExecutionData> tasks,
+            List<TaskDependencyData> dependencies
+    ) throws SQLException {
+
+        for (TaskExecutionData task : tasks) {
+            taskRepository.save(connection, task);
+        }
+
+        dependencyRepository.saveAll(
+                connection,
+                workflow.id(),
+                dependencies
+        );
+    }
+
+    private static Map<String, UUID> validateAndBuildTaskMap(
+            WorkflowExecutionData workflow,
+            List<TaskExecutionData> tasks,
+            List<TaskDependencyData> dependencies
+    ) {
+
+        Objects.requireNonNull(workflow, "Workflow cannot be null");
+        Objects.requireNonNull(tasks, "Tasks cannot be null");
+        Objects.requireNonNull(dependencies, "Dependencies cannot be null");
+
+        UUID workflowId = workflow.id();
         Map<String, UUID> taskExecutionIds = new HashMap<>();
 
         for (TaskExecutionData task : tasks) {
+            Objects.requireNonNull(task, "Task cannot be null");
+
+            if (!workflowId.equals(task.workflowExecutionId())) {
+                throw new IllegalArgumentException(
+                        "Every task must belong to the supplied workflow"
+                );
+            }
+
             UUID previous = taskExecutionIds.put(
                     task.taskId(),
                     task.id()
@@ -82,102 +199,8 @@ public final class WorkflowPersistenceService {
             }
         }
 
-        /*
-         * All workflow-related inserts share one transaction.
-         */
-        try (Connection connection = connectionFactory.getConnection()) {
-
-            connection.setAutoCommit(false);
-
-            try {
-                // 1. Insert the parent workflow execution.
-                workflowRepository.save(
-                        connection,
-                        workflow
-                );
-
-                // 2. Insert task executions.
-                // Task rows must exist before dependency rows because
-                // task_dependencies contains foreign keys to task_executions.
-                for (TaskExecutionData task : tasks) {
-                    taskRepository.save(
-                            connection,
-                            task
-                    );
-                }
-
-                // 3. Insert dependency edges.
-                dependencyRepository.saveAll(
-                        connection,
-                        workflow.id(),
-                        dependencies
-                );
-
-                // 4. Commit all changes atomically.
-                connection.commit();
-
-            } catch (SQLException | RuntimeException exception) {
-
-                try {
-                    connection.rollback();
-                } catch (SQLException rollbackException) {
-                    exception.addSuppressed(rollbackException);
-                }
-
-                throw exception;
-            }
-        }
-
-        /*
-         * The transaction has committed successfully.
-         * It is now safe to give the caller a context for attempt records.
-         */
-        return new WorkflowPersistenceContext(
-                workflow.id(),
-                taskExecutionIds
-        );
-    }
-
-    private static void validateInput(
-            WorkflowExecutionData workflow,
-            List<TaskExecutionData> tasks,
-            List<TaskDependencyData> dependencies
-    ) {
-        Objects.requireNonNull(
-                workflow,
-                "Workflow cannot be null"
-        );
-
-        Objects.requireNonNull(
-                tasks,
-                "Tasks cannot be null"
-        );
-
-        Objects.requireNonNull(
-                dependencies,
-                "Dependencies cannot be null"
-        );
-
-        UUID workflowId = workflow.id();
-
-        for (TaskExecutionData task : tasks) {
-            Objects.requireNonNull(
-                    task,
-                    "Task cannot be null"
-            );
-
-            if (!workflowId.equals(task.workflowExecutionId())) {
-                throw new IllegalArgumentException(
-                        "Every task must belong to the supplied workflow"
-                );
-            }
-        }
-
         for (TaskDependencyData dependency : dependencies) {
-            Objects.requireNonNull(
-                    dependency,
-                    "Dependency cannot be null"
-            );
+            Objects.requireNonNull(dependency, "Dependency cannot be null");
 
             if (!workflowId.equals(dependency.workflowExecutionId())) {
                 throw new IllegalArgumentException(
@@ -185,5 +208,24 @@ public final class WorkflowPersistenceService {
                 );
             }
         }
+
+        return taskExecutionIds;
+    }
+
+    private static void rollback(
+            Connection connection,
+            Exception originalException
+    ) {
+        try {
+            connection.rollback();
+        } catch (SQLException rollbackException) {
+            originalException.addSuppressed(rollbackException);
+        }
+    }
+
+    public record IdempotentSaveResult(
+            WorkflowExecutionData workflow,
+            boolean created
+    ) {
     }
 }

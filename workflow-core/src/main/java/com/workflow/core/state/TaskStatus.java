@@ -1,3 +1,4 @@
+
 package com.workflow.core.state;
 
 public enum TaskStatus {
@@ -6,5 +7,6 @@ public enum TaskStatus {
     RUNNING,
     COMPLETED,
     FAILED,
-    BLOCKED
+    BLOCKED,
+    CANCELLED
 }

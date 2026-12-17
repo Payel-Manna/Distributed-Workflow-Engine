@@ -34,17 +34,14 @@ public class WorkerExecutionLoop {
     }
 
     /**
-     * Executes one polling cycle.
-     *
-     * @return true if a task was claimed and executed.
+     * Executes one global polling cycle.
      */
     public boolean runOnce(
             UUID workerId,
             Duration leaseDuration
     ) throws SQLException {
 
-        Objects.requireNonNull(workerId);
-        validatePositive(leaseDuration, "Lease duration");
+        validate(workerId, leaseDuration);
 
         Optional<TaskClaim> claim = pollingService.pollOnce(
                 workerId,
@@ -52,19 +49,49 @@ public class WorkerExecutionLoop {
                 leaseDuration
         );
 
+        return executeClaim(claim);
+    }
+
+    /**
+     * Executes one polling cycle restricted to a specific workflow.
+     * Primarily useful for workflow-scoped execution and integration tests.
+     */
+    public boolean runOnce(
+            UUID workerId,
+            Duration leaseDuration,
+            UUID workflowExecutionId
+    ) throws SQLException {
+
+        validate(workerId, leaseDuration);
+
+        Objects.requireNonNull(
+                workflowExecutionId,
+                "Workflow execution ID cannot be null"
+        );
+
+        Optional<TaskClaim> claim = pollingService.pollOnce(
+                workerId,
+                Instant.now(),
+                leaseDuration,
+                workflowExecutionId
+        );
+
+        return executeClaim(claim);
+    }
+
+    private boolean executeClaim(Optional<TaskClaim> claim)
+            throws SQLException {
+
         if (claim.isEmpty()) {
             return false;
         }
 
-        taskExecutor.execute(claim.get(), Instant.now());
-
+        taskExecutor.execute(claim.get());
         return true;
     }
 
     /**
-     * Continuously polls for work until stop() is requested.
-     *
-     * Only one thread may run this loop at a time.
+     * Continuously polls globally until stop() is requested.
      */
     public void run(
             UUID workerId,
@@ -72,9 +99,8 @@ public class WorkerExecutionLoop {
             Duration idlePollInterval
     ) throws SQLException {
 
-        Objects.requireNonNull(workerId);
-        validatePositive(leaseDuration, "Lease duration");
-        validatePositive(idlePollInterval, "Idle poll interval");
+        validate(workerId, leaseDuration);
+        validate(idlePollInterval, "Idle poll interval");
 
         synchronized (lifecycleLock) {
             if (runnerThread != null) {
@@ -104,12 +130,7 @@ public class WorkerExecutionLoop {
                     continue;
                 }
 
-                // Finish the already-claimed task even if stop()
-                // is requested while the handler is executing.
-                taskExecutor.execute(
-                        claim.get(),
-                        Instant.now()
-                );
+                taskExecutor.execute(claim.get());
             }
 
         } finally {
@@ -120,12 +141,6 @@ public class WorkerExecutionLoop {
         }
     }
 
-    /**
-     * Atomically checks the shutdown flag and claims a task.
-     *
-     * stop() cannot complete its state change in the middle
-     * of this claim operation.
-     */
     private Optional<TaskClaim> claimNextTaskIfRunning(
             UUID workerId,
             Duration leaseDuration
@@ -171,21 +186,22 @@ public class WorkerExecutionLoop {
         }
     }
 
-    /**
-     * Requests graceful shutdown.
-     *
-     * An idle worker wakes immediately.
-     * An executing task is allowed to finish.
-     */
     public void stop() {
-
         synchronized (lifecycleLock) {
             stopRequested = true;
             lifecycleLock.notifyAll();
         }
     }
 
-    private static void validatePositive(
+    private static void validate(
+            UUID workerId,
+            Duration leaseDuration
+    ) {
+        Objects.requireNonNull(workerId, "Worker ID cannot be null");
+        validate(leaseDuration, "Lease duration");
+    }
+
+    private static void validate(
             Duration duration,
             String name
     ) {
