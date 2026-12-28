@@ -1,5 +1,7 @@
 # Distributed Workflow Orchestration Engine
 
+![CI](https://github.com/Payel-Manna/Distributed-Workflow-Engine/actions/workflows/ci.yml/badge.svg)
+
 Runs DAGs of dependent tasks across independent Java 21 workers. PostgreSQL is
 the source of truth; RabbitMQ only tells workers that work may be waiting.
 
