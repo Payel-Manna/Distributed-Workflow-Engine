@@ -21,6 +21,9 @@ Module dependencies: `core`, `worker`, `observability`, `messaging` are leaves;
 `persistence` uses all four; `recovery` uses `persistence`; `api` uses
 `core`, `persistence` and `recovery`.
 
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the schema, scheduling,
+recovery and messaging failure handling.
+
 ## States
 
 ```mermaid
@@ -88,7 +91,8 @@ Demo handlers exist for `demo-greeting`, `task-a` and `task-b`.
 | `GET /api/workflows/{id}` | Workflow status |
 | `GET /api/workflows/{id}/tasks` | Task states |
 | `POST /api/workflows/{id}/cancel`, `/pause`, `/resume` | Lifecycle |
-| `GET /health` | Health |
+| `GET /health` | API health |
+| `GET /health/broker` | RabbitMQ: `UP`, `DOWN` (503) or `DISABLED` |
 
 ## Tests
 
@@ -100,7 +104,8 @@ docker exec workflow-postgres psql -U workflow_user -d postgres \
 mvn clean install
 ```
 
-The broker round-trip test is skipped when RabbitMQ is not reachable.
+Broker tests are skipped when RabbitMQ is not reachable. Stop the Compose
+`api` and `worker` containers first: they consume from the same queue.
 
 ## Benchmark
 

@@ -1,6 +1,10 @@
 package com.workflow.persistence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.GetResponse;
+import com.workflow.messaging.RabbitTopology;
 import com.rabbitmq.client.ConnectionFactory;
 import com.workflow.core.execution.TaskResult;
 import com.workflow.core.model.TaskDefinition;
@@ -22,6 +26,14 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -42,6 +54,7 @@ class TaskOutboxIntegrationTest {
     private PostgresTaskExecutionRepository tasks;
 
     private final Set<UUID> workflowIds = new HashSet<>();
+    private final AtomicInteger handlerRuns = new AtomicInteger();
     private final Set<UUID> workerIds = ConcurrentHashMap.newKeySet();
 
     @BeforeEach
@@ -329,7 +342,10 @@ class TaskOutboxIntegrationTest {
                 new PostgresTaskDependencyRepository(connectionFactory),
                 attempts, leases, leaseService,
                 new WorkflowDefinitionSerializer(mapper), mapper,
-                Map.of("task-1", context -> TaskResult.of(Map.of("ok", true)))) {
+                Map.of("task-1", context -> {
+                    handlerRuns.incrementAndGet();
+                    return TaskResult.of(Map.of("ok", true));
+                })) {
             @Override
             public TaskExecutionData execute(TaskClaim claim)
                     throws SQLException {
@@ -354,6 +370,269 @@ class TaskOutboxIntegrationTest {
         };
 
         return new WorkerExecutionLoop(polling, executor);
+    }
+
+    @Test
+    void duplicateMessagesShouldExecuteTaskOnlyOnce() throws Exception {
+        String uri = requireBroker();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try (IdleWorker first = new IdleWorker(executor);
+             IdleWorker second = new IdleWorker(executor);
+             RabbitTaskReadyConsumer one =
+                     new RabbitTaskReadyConsumer(uri, first.loop::wakeUp);
+             RabbitTaskReadyConsumer two =
+                     new RabbitTaskReadyConsumer(uri, second.loop::wakeUp);
+             RabbitTaskReadyPublisher publisher =
+                     new RabbitTaskReadyPublisher(uri)) {
+
+            one.start();
+            two.start();
+            Thread.sleep(1_000);
+
+            TaskExecutionData task = createWorkflow("READY", null);
+            publisher.publish(Collections.nCopies(5, eventFor(task)));
+
+            awaitCompletion(task);
+            Thread.sleep(1_000); // let the remaining copies arrive
+
+            assertEquals(1, handlerRuns.get());
+            assertEquals(1, new PostgresTaskAttemptRepository(connectionFactory)
+                    .findByTaskExecutionId(task.id()).size());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void messageShouldBeRedeliveredWhenConsumerDiesBeforeAck()
+            throws Exception {
+        String uri = requireBroker();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try (IdleWorker worker = new IdleWorker(executor);
+             RabbitTaskReadyPublisher publisher =
+                     new RabbitTaskReadyPublisher(uri)) {
+
+            TaskExecutionData task = createWorkflow("READY", null);
+            TaskReadyEvent event = eventFor(task);
+            publisher.publish(List.of(event));
+
+            // Receive without acknowledging, then drop the connection.
+            try (Connection connection = connect(uri)) {
+                awaitMessage(connection.createChannel(),
+                        RabbitTopology.QUEUE, event.toJson());
+            }
+            assertEquals("READY",
+                    tasks.findById(task.id()).orElseThrow().status());
+
+            try (RabbitTaskReadyConsumer consumer =
+                         new RabbitTaskReadyConsumer(uri, worker.loop::wakeUp)) {
+                consumer.start();
+                awaitCompletion(task);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void malformedMessageShouldBeDeadLettered() throws Exception {
+        String uri = requireBroker();
+        byte[] garbage = ("not-json-" + UUID.randomUUID())
+                .getBytes(StandardCharsets.UTF_8);
+
+        try (Connection connection = connect(uri);
+             RabbitTaskReadyConsumer consumer =
+                     new RabbitTaskReadyConsumer(uri, () -> { })) {
+            Channel channel = connection.createChannel();
+            RabbitTopology.declare(channel);
+            channel.basicPublish(RabbitTopology.EXCHANGE,
+                    RabbitTopology.ROUTING_KEY, null, garbage);
+
+            consumer.start();
+
+            GetResponse dead = awaitMessage(
+                    channel, RabbitTopology.DEAD_LETTER_QUEUE, garbage);
+            channel.basicAck(dead.getEnvelope().getDeliveryTag(), false);
+        }
+    }
+
+    @Test
+    void messagingShouldResumeAfterBrokerOutage() throws Exception {
+        String uri = requireBroker();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try (BrokerProxy proxy = new BrokerProxy(URI.create(uri));
+             IdleWorker worker = new IdleWorker(executor);
+             RabbitTaskReadyPublisher publisher =
+                     new RabbitTaskReadyPublisher(proxy.uri());
+             RabbitTaskReadyConsumer consumer =
+                     new RabbitTaskReadyConsumer(proxy.uri(), worker.loop::wakeUp);
+             OutboxRelay relay =
+                     new OutboxRelay(connectionFactory, publisher, 100)) {
+
+            consumer.start();
+            assertTrue(publisher.isReachable());
+            Thread.sleep(1_000);
+
+            proxy.cut();
+            TaskExecutionData task = createWorkflow("READY", null);
+            assertThrows(Exception.class, relay::relayOnce);
+            assertFalse(publisher.isReachable());
+
+            proxy.restore();
+            assertTrue(publisher.isReachable());
+            assertEquals(1, relay.relayOnce());
+
+            // Needs the consumer to have reconnected on its own.
+            awaitCompletion(task);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    /** A running worker that will not poll again for 60 seconds. */
+    private final class IdleWorker implements AutoCloseable {
+        final WorkerExecutionLoop loop = createLoop();
+        private final Future<?> running;
+
+        IdleWorker(ExecutorService executor) throws Exception {
+            UUID workerId = new WorkerRegistryService(
+                    new PostgresWorkerRepository(connectionFactory),
+                    Duration.ofSeconds(30))
+                    .register("idle-" + UUID.randomUUID(), "localhost").id();
+            workerIds.add(workerId);
+            running = executor.submit(() -> {
+                loop.run(workerId, Duration.ofSeconds(30),
+                        Duration.ofSeconds(60), 1);
+                return null;
+            });
+            Thread.sleep(500);
+        }
+
+        @Override
+        public void close() throws Exception {
+            loop.stop();
+            running.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Forwards to the broker, and can simulate losing the network. */
+    private static final class BrokerProxy implements AutoCloseable {
+        private final URI target;
+        private final ServerSocket server;
+        private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
+        private volatile boolean down;
+
+        BrokerProxy(URI target) throws IOException {
+            this.target = target;
+            this.server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            daemon(this::accept);
+        }
+
+        String uri() throws Exception {
+            return new URI(target.getScheme(), target.getUserInfo(), "127.0.0.1",
+                    server.getLocalPort(), target.getPath(), null, null).toString();
+        }
+
+        void cut() {
+            down = true;
+            sockets.forEach(BrokerProxy::closeQuietly);
+            sockets.clear();
+        }
+
+        void restore() {
+            down = false;
+        }
+
+        private void accept() {
+            while (!server.isClosed()) {
+                try {
+                    Socket client = server.accept();
+                    if (down) {
+                        closeQuietly(client);
+                        continue;
+                    }
+                    Socket broker = new Socket(target.getHost(), target.getPort());
+                    sockets.add(client);
+                    sockets.add(broker);
+                    daemon(() -> pipe(client, broker));
+                    daemon(() -> pipe(broker, client));
+                } catch (IOException exception) {
+                    // Closed, or the broker refused this connection.
+                }
+            }
+        }
+
+        private static void pipe(Socket from, Socket to) {
+            try (InputStream in = from.getInputStream();
+                 OutputStream out = to.getOutputStream()) {
+                in.transferTo(out);
+            } catch (IOException exception) {
+                // The connection was cut.
+            } finally {
+                closeQuietly(from);
+                closeQuietly(to);
+            }
+        }
+
+        private static void daemon(Runnable task) {
+            Thread thread = new Thread(task, "broker-proxy");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private static void closeQuietly(Socket socket) {
+            try {
+                socket.close();
+            } catch (IOException exception) {
+                // Nothing to do.
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            server.close();
+            cut();
+        }
+    }
+
+    private static String requireBroker() {
+        String uri = System.getenv().getOrDefault(
+                "WORKFLOW_RABBITMQ_URI", "amqp://guest:guest@127.0.0.1:5672");
+        Assumptions.assumeTrue(brokerReachable(uri), "RabbitMQ not running");
+        return uri;
+    }
+
+    private static Connection connect(String uri) throws Exception {
+        ConnectionFactory factory = new ConnectionFactory();
+        factory.setUri(uri);
+        return factory.newConnection();
+    }
+
+    /**
+     * Takes messages without acknowledging until the body matches. The others
+     * return to the queue when the connection closes.
+     */
+    private static GetResponse awaitMessage(
+            Channel channel, String queue, byte[] body) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+
+        while (System.nanoTime() < deadline) {
+            GetResponse response = channel.basicGet(queue, false);
+            if (response == null) {
+                Thread.sleep(50);
+            } else if (Arrays.equals(body, response.getBody())) {
+                return response;
+            }
+        }
+        return fail("message not found in " + queue);
+    }
+
+    private static TaskReadyEvent eventFor(TaskExecutionData task) {
+        return new TaskReadyEvent(UUID.randomUUID(), task.id(),
+                task.workflowExecutionId(), TRACEPARENT, null);
     }
 
     private static boolean brokerReachable(String uri) {

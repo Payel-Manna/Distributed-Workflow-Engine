@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -106,6 +107,26 @@ public final class WorkflowApiServer implements AutoCloseable {
 
         server.createContext("/health", this::handleHealth);
         server.createContext("/api/workflows", this::handleWorkflows);
+    }
+
+    /**
+     * Adds GET /health/broker. It is separate from /health because workers
+     * keep polling without a broker, so its loss does not make the API unready.
+     *
+     * @param status returns "UP", "DOWN" or "DISABLED"
+     */
+    public void addBrokerHealthCheck(Supplier<String> status) {
+        server.createContext("/health/broker", exchange -> {
+            if (!"GET".equals(exchange.getRequestMethod())) {
+                sendError(exchange, 405, "Method not allowed");
+                return;
+            }
+
+            String current = status.get();
+
+            sendJson(exchange, "DOWN".equals(current) ? 503 : 200,
+                    Map.of("status", current, "service", "rabbitmq"));
+        });
     }
 
     public void start() {

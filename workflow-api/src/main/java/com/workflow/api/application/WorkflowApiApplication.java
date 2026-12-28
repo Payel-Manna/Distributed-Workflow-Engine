@@ -188,6 +188,10 @@ public final class WorkflowApiApplication {
                 pauseService
         );
 
+        server.addBrokerHealthCheck(publisher == null
+                ? () -> "DISABLED"
+                : () -> publisher.isReachable() ? "UP" : "DOWN");
+
         CountDownLatch shutdownLatch = new CountDownLatch(1);
 
         Runtime.getRuntime().addShutdownHook(

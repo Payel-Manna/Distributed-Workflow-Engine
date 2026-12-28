@@ -55,6 +55,17 @@ public final class RabbitTaskReadyPublisher
         }
     }
 
+    /** True if the broker can be reached, connecting first if necessary. */
+    public synchronized boolean isReachable() {
+        try {
+            channel();
+            return true;
+        } catch (Exception exception) {
+            close();
+            return false;
+        }
+    }
+
     private Channel channel() throws Exception {
         if (channel == null || !channel.isOpen()) {
             close();
