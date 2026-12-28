@@ -22,6 +22,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
+import com.workflow.observability.WorkflowTracing;
+import io.opentelemetry.api.trace.Span;
+
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -52,6 +55,7 @@ public final class WorkerCrashRecoveryService {
     private final WorkflowExecutionRepository workflowExecutionRepository;
     private final WorkflowDefinitionSerializer definitionSerializer;
     private final WorkflowMetrics metrics;
+    private final WorkflowTracing tracing;
 
     public WorkerCrashRecoveryService(
             DatabaseConnectionFactory connectionFactory,
@@ -81,6 +85,28 @@ public final class WorkerCrashRecoveryService {
             WorkflowDefinitionSerializer definitionSerializer,
             WorkflowMetrics metrics
     ) {
+        this(
+                connectionFactory,
+                leaseRepository,
+                taskExecutionRepository,
+                attemptRepository,
+                workflowExecutionRepository,
+                definitionSerializer,
+                metrics,
+                null
+        );
+    }
+
+    public WorkerCrashRecoveryService(
+            DatabaseConnectionFactory connectionFactory,
+            WorkerLeaseRepository leaseRepository,
+            TaskExecutionRepository taskExecutionRepository,
+            TaskAttemptRepository attemptRepository,
+            WorkflowExecutionRepository workflowExecutionRepository,
+            WorkflowDefinitionSerializer definitionSerializer,
+            WorkflowMetrics metrics,
+            WorkflowTracing tracing
+    ) {
         this.connectionFactory = Objects.requireNonNull(connectionFactory);
         this.leaseRepository = Objects.requireNonNull(leaseRepository);
         this.taskExecutionRepository =
@@ -91,6 +117,7 @@ public final class WorkerCrashRecoveryService {
         this.definitionSerializer =
                 Objects.requireNonNull(definitionSerializer);
         this.metrics = metrics;
+        this.tracing = tracing;
     }
 
     /**
@@ -160,6 +187,7 @@ public final class WorkerCrashRecoveryService {
                             candidate.taskExecutionId(),
                             outcome
                     );
+                    traceRecovery(candidate, outcome);
                 }
 
             } catch (SQLException | RuntimeException exception) {
@@ -185,6 +213,43 @@ public final class WorkerCrashRecoveryService {
                 skipped,
                 recoveryErrors
         );
+    }
+
+    /**
+     * Adds a span to the workflow's original trace once the recovery has
+     * committed. Tracing problems never affect the recovery itself.
+     */
+    private void traceRecovery(
+            WorkerLeaseData candidate,
+            RecoveryOutcome outcome
+    ) {
+        if (tracing == null) {
+            return;
+        }
+
+        try {
+            TaskExecutionData task = taskExecutionRepository
+                    .findById(candidate.taskExecutionId())
+                    .orElseThrow();
+            WorkflowExecutionData workflow = workflowExecutionRepository
+                    .findById(task.workflowExecutionId())
+                    .orElseThrow();
+
+            Span span = tracing.startSpan(
+                    "task.recovery",
+                    workflow.traceparent(),
+                    workflow.tracestate()
+            );
+            span.setAttribute("workflow.execution.id", workflow.id().toString());
+            span.setAttribute("task.id", task.taskId());
+            span.setAttribute("task.execution.id", task.id().toString());
+            span.setAttribute("worker.id", candidate.workerId().toString());
+            span.setAttribute("recovery.outcome", outcome.name());
+            span.end();
+
+        } catch (SQLException | RuntimeException exception) {
+            LOGGER.warn("Could not record recovery span", exception);
+        }
     }
 
     private RecoveryOutcome recoverOne(

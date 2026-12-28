@@ -104,19 +104,28 @@ The broker round-trip test is skipped when RabbitMQ is not reachable.
 
 ## Benchmark
 
-Measured on a 2-core, 7 GB Linux sandbox with PostgreSQL 16 on the same
-machine; 1,000 tasks of 10 ms in 100 workflows; workers as threads in one JVM;
-polling only (no RabbitMQ). One run each, so treat as indicative.
+8-core, 7.4 GB laptop with PostgreSQL 17 in Docker on the same machine; 10 ms
+tasks, 10 per workflow, all submitted up front; workers as threads in one JVM,
+polling only (no RabbitMQ). One run each.
+
+10,000 tasks:
 
 | Workers x concurrency | Tasks/s | Queue wait p50 | p95 |
 |---|---|---|---|
-| 1 x 1 | 44 | 13.3 s | 21.8 s |
-| 1 x 4 | 90 | 6.3 s | 10.8 s |
-| 4 x 2 | 166 | 3.2 s | 5.8 s |
+| 1 x 1 | 43 | 119.0 s | 219.8 s |
+| 1 x 4 | 179 | 28.7 s | 53.0 s |
+| 4 x 2 | 243 | 22.2 s | 38.4 s |
 
-Queue wait is dominated by backlog, since all tasks are submitted up front.
-Rerun on your hardware with `ThroughputBenchmark`
-(`workflow-persistence/src/test/java/.../benchmark`) against an idle database.
+1,000 tasks: 29, 40 and 233 tasks/s for the same configurations. These short
+runs disagree with the longer ones (1 x 4: 40 against 179), so they are not
+reliable. The cause has not been investigated; the machine was also using swap.
+
+Queue wait is mostly backlog. Going from 4 to 8 task slots gave much less than
+double the throughput.
+
+**Recovery time:** with a 30 s lease and a 5 s recovery interval, a task
+started on another worker 31, 29 and 28 s after its worker was killed
+(Docker Compose stack, three runs).
 
 ## Known limitations
 
@@ -125,4 +134,4 @@ Rerun on your hardware with `ThroughputBenchmark`
 - A message wakes one worker; if it is full, others find the task by polling.
 - With no broker configured, unpublished outbox rows accumulate.
 - Crash recovery runs in the API process, so it pauses while the API is down.
-- No recovery spans, no worker liveness monitor, no authentication.
+- No worker liveness monitor, no authentication.

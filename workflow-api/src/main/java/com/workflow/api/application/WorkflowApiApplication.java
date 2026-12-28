@@ -146,7 +146,8 @@ public final class WorkflowApiApplication {
                                 new PostgresTaskAttemptRepository(connectionFactory),
                                 workflowRepository,
                                 serializer,
-                                new WorkflowMetrics(registry)
+                                new WorkflowMetrics(registry),
+                                tracing
                         ),
                         Duration.ofSeconds(5)
                 );
