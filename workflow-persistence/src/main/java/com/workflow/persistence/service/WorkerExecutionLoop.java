@@ -1,5 +1,8 @@
 package com.workflow.persistence.service;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -13,6 +16,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class WorkerExecutionLoop {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(WorkerExecutionLoop.class);
+
+    private static final Duration INITIAL_ERROR_BACKOFF = Duration.ofMillis(500);
+    private static final Duration MAX_ERROR_BACKOFF = Duration.ofSeconds(30);
 
     private final WorkerPollingService pollingService;
     private final WorkerTaskExecutor taskExecutor;
@@ -143,17 +152,11 @@ public class WorkerExecutionLoop {
                 }
         );
 
-        AtomicReference<SQLException> executionFailure =
-                new AtomicReference<>();
+        AtomicReference<Error> fatalError = new AtomicReference<>();
+        Duration backoff = INITIAL_ERROR_BACKOFF;
 
         try {
-            while (true) {
-
-                SQLException failure = executionFailure.get();
-
-                if (failure != null) {
-                    break;
-                }
+            while (fatalError.get() == null) {
 
                 if (isStopRequested()) {
                     if (availableSlots.availablePermits() == maxConcurrency) {
@@ -177,9 +180,15 @@ public class WorkerExecutionLoop {
                             workerId,
                             leaseDuration
                     );
-                } catch (SQLException exception) {
+                    backoff = INITIAL_ERROR_BACKOFF;
+                } catch (SQLException | RuntimeException exception) {
+                    // Usually a database outage: back off and try again.
                     availableSlots.release();
-                    throw exception;
+                    LOGGER.warn("Polling failed, retrying in {} ms",
+                            backoff.toMillis(), exception);
+                    waitForNextPoll(backoff);
+                    backoff = nextBackoff(backoff);
+                    continue;
                 }
 
                 if (claim.isEmpty()) {
@@ -198,20 +207,13 @@ public class WorkerExecutionLoop {
                     taskPool.execute(() -> {
                         try {
                             taskExecutor.execute(taskClaim);
-                        } catch (SQLException exception) {
-                            executionFailure.compareAndSet(
-                                    null,
-                                    exception
-                            );
-                            stop();
-                        } catch (RuntimeException | Error exception) {
-                            executionFailure.compareAndSet(
-                                    null,
-                                    new SQLException(
-                                            "Task execution failed unexpectedly",
-                                            exception
-                                    )
-                            );
+                        } catch (SQLException | RuntimeException exception) {
+                            // Lease renewal has stopped, so crash recovery
+                            // picks the task up once the lease expires.
+                            LOGGER.error("Task execution could not be completed",
+                                    exception);
+                        } catch (Error error) {
+                            fatalError.compareAndSet(null, error);
                             stop();
                         } finally {
                             availableSlots.release();
@@ -250,11 +252,18 @@ public class WorkerExecutionLoop {
             }
         }
 
-        SQLException failure = executionFailure.get();
+        Error error = fatalError.get();
 
-        if (failure != null) {
-            throw failure;
+        if (error != null) {
+            throw error;
         }
+    }
+
+    private static Duration nextBackoff(Duration current) {
+        Duration doubled = current.multipliedBy(2);
+        return doubled.compareTo(MAX_ERROR_BACKOFF) > 0
+                ? MAX_ERROR_BACKOFF
+                : doubled;
     }
 
     private Optional<TaskClaim> claimNextTaskIfRunning(

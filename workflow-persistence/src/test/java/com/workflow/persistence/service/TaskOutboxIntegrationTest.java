@@ -15,6 +15,7 @@ import com.workflow.persistence.model.TaskExecutionData;
 import com.workflow.persistence.model.WorkflowExecutionData;
 import com.workflow.persistence.repository.postgres.*;
 import com.workflow.persistence.serializer.WorkflowDefinitionSerializer;
+import com.workflow.worker.model.Worker;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -27,6 +28,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -209,7 +211,110 @@ class TaskOutboxIntegrationTest {
         }
     }
 
+    @Test
+    void shouldKeepRunningAfterDatabaseErrorWhilePolling() throws Exception {
+        TaskExecutionData task = createWorkflow("READY", null);
+        assertCompletesDespiteFailure(task, 2, 0);
+    }
+
+    @Test
+    void shouldKeepRunningWhenOneExecutionCannotBePersisted() throws Exception {
+        createWorkflow("READY", null);
+        TaskExecutionData second = createWorkflow("READY", null);
+        assertCompletesDespiteFailure(second, 0, 1);
+    }
+
+    @Test
+    void shouldKeepRunningAfterHeartbeatDatabaseError() throws Exception {
+        var heartbeats = new AtomicInteger();
+        var registry = new WorkerRegistryService(
+                new PostgresWorkerRepository(connectionFactory),
+                Duration.ofSeconds(30)) {
+            @Override
+            public Worker heartbeat(UUID workerId, Instant heartbeatAt)
+                    throws SQLException {
+                if (heartbeats.incrementAndGet() == 1) {
+                    throw new SQLException("simulated database outage");
+                }
+                return super.heartbeat(workerId, heartbeatAt);
+            }
+        };
+
+        var runtime = new WorkerRuntime(registry, createLoop(),
+                "heartbeat-" + UUID.randomUUID(), "localhost",
+                Duration.ofMillis(100));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try {
+            Future<?> running = executor.submit(() -> {
+                runtime.run(Duration.ofSeconds(30), Duration.ofMillis(20));
+                return null;
+            });
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (heartbeats.get() < 3) {
+                assertTrue(System.nanoTime() < deadline, "heartbeats stopped");
+                Thread.sleep(20);
+            }
+            workerIds.add(runtime.getWorkerId());
+            assertTrue(runtime.isRunning());
+
+            runtime.stop();
+            running.get(10, TimeUnit.SECONDS);
+        } finally {
+            runtime.stop();
+            executor.shutdownNow();
+        }
+    }
+
+    private void assertCompletesDespiteFailure(
+            TaskExecutionData task, int pollFailures, int executionFailures)
+            throws Exception {
+        UUID workerId = new WorkerRegistryService(
+                new PostgresWorkerRepository(connectionFactory),
+                Duration.ofSeconds(30))
+                .register("resilient-" + UUID.randomUUID(), "localhost").id();
+        workerIds.add(workerId);
+
+        WorkerExecutionLoop loop = createLoop(pollFailures, executionFailures);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+
+        try {
+            Future<?> running = executor.submit(() -> {
+                loop.run(workerId, Duration.ofSeconds(30),
+                        Duration.ofMillis(20), 1);
+                return null;
+            });
+
+            awaitCompletion(task);
+            assertFalse(running.isDone(), "worker loop must still be running");
+
+            loop.stop();
+            running.get(10, TimeUnit.SECONDS);
+        } finally {
+            loop.stop();
+            executor.shutdownNow();
+        }
+    }
+
+    private void awaitCompletion(TaskExecutionData task) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+
+        while (!"COMPLETED".equals(
+                tasks.findById(task.id()).orElseThrow().status())) {
+            assertTrue(System.nanoTime() < deadline, "task did not complete");
+            Thread.sleep(50);
+        }
+    }
+
     private WorkerExecutionLoop createLoop() {
+        return createLoop(0, 0);
+    }
+
+    private WorkerExecutionLoop createLoop(
+            int pollFailures, int executionFailures) {
+        var remainingPollFailures = new AtomicInteger(pollFailures);
+        var remainingExecutionFailures = new AtomicInteger(executionFailures);
         var attempts = new PostgresTaskAttemptRepository(connectionFactory);
         var leases = new PostgresWorkerLeaseRepository(connectionFactory);
         var mapper = new ObjectMapper();
@@ -224,13 +329,31 @@ class TaskOutboxIntegrationTest {
                 new PostgresTaskDependencyRepository(connectionFactory),
                 attempts, leases, leaseService,
                 new WorkflowDefinitionSerializer(mapper), mapper,
-                Map.of("task-1", context -> TaskResult.of(Map.of("ok", true))));
+                Map.of("task-1", context -> TaskResult.of(Map.of("ok", true)))) {
+            @Override
+            public TaskExecutionData execute(TaskClaim claim)
+                    throws SQLException {
+                if (remainingExecutionFailures.getAndDecrement() > 0) {
+                    throw new SQLException("simulated failure saving result");
+                }
+                return super.execute(claim);
+            }
+        };
 
-        return new WorkerExecutionLoop(
-                new WorkerPollingService(new TaskClaimService(
-                        connectionFactory, tasks, attempts,
-                        leaseService, workflows)),
-                executor);
+        var polling = new WorkerPollingService(new TaskClaimService(
+                connectionFactory, tasks, attempts, leaseService, workflows)) {
+            @Override
+            public Optional<TaskClaim> pollOnce(
+                    UUID workerId, Instant now, Duration leaseDuration)
+                    throws SQLException {
+                if (remainingPollFailures.getAndDecrement() > 0) {
+                    throw new SQLException("simulated database outage");
+                }
+                return super.pollOnce(workerId, now, leaseDuration);
+            }
+        };
+
+        return new WorkerExecutionLoop(polling, executor);
     }
 
     private static boolean brokerReachable(String uri) {

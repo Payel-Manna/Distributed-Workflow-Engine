@@ -120,8 +120,6 @@ Rerun on your hardware with `ThroughputBenchmark`
 
 ## Known limitations
 
-- A database error while polling or saving a result stops the worker; it relies
-  on a process or container restart.
 - A claim can come back empty if every ready task of the selected workflow is
   locked by other claimers, even when other workflows have work.
 - A message wakes one worker; if it is full, others find the task by polling.

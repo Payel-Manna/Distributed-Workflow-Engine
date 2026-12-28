@@ -4,6 +4,9 @@ package com.workflow.persistence.service;
 import com.workflow.observability.WorkflowMetrics;
 import com.workflow.worker.model.Worker;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -15,6 +18,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class WorkerRuntime {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(WorkerRuntime.class);
 
     private final WorkerRegistryService registryService;
     private final WorkerExecutionLoop executionLoop;
@@ -272,6 +278,14 @@ public class WorkerRuntime {
     if (metrics != null) {
         metrics.heartbeatSucceeded();
     }
+
+} catch (SQLException | WorkerConcurrencyException exception) {
+
+    // Transient: keep running and try again at the next interval.
+    if (metrics != null) {
+        metrics.heartbeatFailed();
+    }
+    LOGGER.warn("Heartbeat failed, will retry", exception);
 
 } catch (Exception exception) {
 
