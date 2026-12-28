@@ -10,6 +10,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import com.workflow.observability.WorkflowMetrics;
 
 /**
  * Periodically renews a task's worker lease while its handler executes.
@@ -20,15 +21,19 @@ import java.util.concurrent.atomic.AtomicReference;
 public class LeaseRenewalService {
 
     private final WorkerLeaseService workerLeaseService;
+    private final WorkflowMetrics metrics;
 
-    public LeaseRenewalService(
-            WorkerLeaseService workerLeaseService
-    ) {
-        this.workerLeaseService = Objects.requireNonNull(
-                workerLeaseService,
-                "Worker lease service cannot be null"
-        );
-    }
+    public LeaseRenewalService(WorkerLeaseService workerLeaseService) {
+    this(workerLeaseService, null);
+}
+
+public LeaseRenewalService(
+        WorkerLeaseService workerLeaseService,
+        WorkflowMetrics metrics
+) {
+    this.workerLeaseService = Objects.requireNonNull(workerLeaseService);
+    this.metrics = metrics;
+}
 
     /**
      * Starts lease renewal without a cancellation callback.
@@ -116,17 +121,17 @@ public class LeaseRenewalService {
 
                             } catch (Exception exception) {
 
-                                if (renewalFailure.compareAndSet(
-                                        null,
-                                        exception
-                                )) {
-                                    try {
-                                        onLeaseLost.run();
-                                    } catch (RuntimeException callbackException) {
-                                        exception.addSuppressed(
-                                                callbackException
-                                        );
-                                    }
+                                if (renewalFailure.compareAndSet(null, exception)) {
+
+                                    if (metrics != null) {
+                                        metrics.leaseRenewalFailed();
+                                   }
+
+                                  try {
+                                      onLeaseLost.run();
+                                  } catch (RuntimeException callbackException) {
+                                        exception.addSuppressed(callbackException);
+                                  }
                                 }
                             }
                         }

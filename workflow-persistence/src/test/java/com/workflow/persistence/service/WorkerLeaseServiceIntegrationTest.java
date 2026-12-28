@@ -49,14 +49,19 @@ class WorkerLeaseServiceIntegrationTest {
     private final Set<UUID> createdWorkerIds = new HashSet<>();
      
     @AfterEach
-    void cleanUp() throws Exception {
-          IntegrationTestCleanup.deleteFixtures(
-              connectionFactory,
-              createdWorkflowIds,
-              createdWorkerIds
+void cleanUp() throws Exception {
+    try {
+        IntegrationTestCleanup.deleteFixtures(
+                connectionFactory,
+                createdWorkflowIds,
+                createdWorkerIds
         );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
+    }
 }
-
     @BeforeEach
     void setUp() {
         DatabaseMigrator.migrate();

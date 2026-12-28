@@ -1,14 +1,16 @@
+
 package com.workflow.api.http;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.workflow.api.service.WorkflowQueryService;
 import com.workflow.api.service.WorkflowSubmissionService;
 import com.workflow.persistence.model.TaskExecutionData;
-import com.workflow.persistence.model.WorkflowExecutionData;
 import com.workflow.persistence.service.WorkflowCancellationService;
 import com.workflow.persistence.service.WorkflowCancellationService.WorkflowCancellationConflictException;
 import com.workflow.persistence.service.WorkflowCancellationService.WorkflowExecutionNotFoundException;
+import com.workflow.persistence.service.WorkflowPauseService;
+import com.workflow.persistence.service.WorkflowPauseService.WorkflowPauseConflictException;
+import com.workflow.persistence.service.WorkflowPauseService.WorkflowPauseNotFoundException;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -18,6 +20,7 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,57 +34,83 @@ public final class WorkflowApiServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService executor;
     private final ObjectMapper objectMapper;
+
     private final WorkflowSubmissionService submissionService;
     private final WorkflowQueryService queryService;
     private final WorkflowCancellationService cancellationService;
+    private final WorkflowPauseService pauseService;
 
     // Backward-compatible constructor.
-public WorkflowApiServer(
-        String host,
-        int port,
-        ObjectMapper objectMapper,
-        WorkflowSubmissionService submissionService,
-        WorkflowQueryService queryService
-) throws IOException {
-    this(
-            host,
-            port,
-            objectMapper,
-            submissionService,
-            queryService,
-            null
-    );
-}
+    public WorkflowApiServer(
+            String host,
+            int port,
+            ObjectMapper objectMapper,
+            WorkflowSubmissionService submissionService,
+            WorkflowQueryService queryService
+    ) throws IOException {
+        this(
+                host,
+                port,
+                objectMapper,
+                submissionService,
+                queryService,
+                null,
+                null
+        );
+    }
 
-// Production constructor with cancellation support.
-public WorkflowApiServer(
-        String host,
-        int port,
-        ObjectMapper objectMapper,
-        WorkflowSubmissionService submissionService,
-        WorkflowQueryService queryService,
-        WorkflowCancellationService cancellationService
-) throws IOException {
+    // Backward-compatible constructor with cancellation support.
+    public WorkflowApiServer(
+            String host,
+            int port,
+            ObjectMapper objectMapper,
+            WorkflowSubmissionService submissionService,
+            WorkflowQueryService queryService,
+            WorkflowCancellationService cancellationService
+    ) throws IOException {
+        this(
+                host,
+                port,
+                objectMapper,
+                submissionService,
+                queryService,
+                cancellationService,
+                null
+        );
+    }
 
-    this.objectMapper = objectMapper;
-    this.submissionService = submissionService;
-    this.queryService = queryService;
-    this.cancellationService = cancellationService;
+    // Production constructor with cancellation and pause/resume support.
+    public WorkflowApiServer(
+            String host,
+            int port,
+            ObjectMapper objectMapper,
+            WorkflowSubmissionService submissionService,
+            WorkflowQueryService queryService,
+            WorkflowCancellationService cancellationService,
+            WorkflowPauseService pauseService
+    ) throws IOException {
 
-    this.server = HttpServer.create(
-            new InetSocketAddress(host, port),
-            0
-    );
+        this.objectMapper = objectMapper;
+        this.submissionService = submissionService;
+        this.queryService = queryService;
+        this.cancellationService = cancellationService;
+        this.pauseService = pauseService;
 
-    this.executor = Executors.newFixedThreadPool(8);
-    this.server.setExecutor(executor);
+        this.server = HttpServer.create(
+                new InetSocketAddress(host, port),
+                0
+        );
 
-    server.createContext("/health", this::handleHealth);
-    server.createContext("/api/workflows", this::handleWorkflows);
-}
+        this.executor = Executors.newFixedThreadPool(8);
+        this.server.setExecutor(executor);
+
+        server.createContext("/health", this::handleHealth);
+        server.createContext("/api/workflows", this::handleWorkflows);
+    }
 
     public void start() {
         server.start();
+
         System.out.println(
                 "Workflow API listening on http://"
                         + server.getAddress().getHostString()
@@ -107,6 +136,7 @@ public WorkflowApiServer(
     }
 
     private void handleWorkflows(HttpExchange exchange) throws IOException {
+
         String method = exchange.getRequestMethod();
         String path = exchange.getRequestURI().getPath();
 
@@ -132,7 +162,8 @@ public WorkflowApiServer(
 
             String[] segments = remainder.split("/");
 
-            if (segments.length < 1 || segments.length > 2
+            if (segments.length < 1
+                    || segments.length > 2
                     || segments[0].isBlank()) {
                 sendError(exchange, 404, "Endpoint not found");
                 return;
@@ -156,16 +187,36 @@ public WorkflowApiServer(
                 handleTaskQuery(exchange, executionId);
                 return;
             }
-             
-             if (segments.length == 2 && "cancel".equals(segments[1])) {
-    if (!"POST".equals(method)) {
-        sendError(exchange, 405, "Method not allowed");
-        return;
-    }
 
-    handleCancellation(exchange, executionId);
-    return;
-}
+            if (segments.length == 2 && "cancel".equals(segments[1])) {
+                if (!"POST".equals(method)) {
+                    sendError(exchange, 405, "Method not allowed");
+                    return;
+                }
+
+                handleCancellation(exchange, executionId);
+                return;
+            }
+
+            if (segments.length == 2 && "pause".equals(segments[1])) {
+                if (!"POST".equals(method)) {
+                    sendError(exchange, 405, "Method not allowed");
+                    return;
+                }
+
+                handlePause(exchange, executionId);
+                return;
+            }
+
+            if (segments.length == 2 && "resume".equals(segments[1])) {
+                if (!"POST".equals(method)) {
+                    sendError(exchange, 405, "Method not allowed");
+                    return;
+                }
+
+                handleResume(exchange, executionId);
+                return;
+            }
 
             if (segments.length == 1) {
                 if (!"GET".equals(method)) {
@@ -182,75 +233,174 @@ public WorkflowApiServer(
         } catch (SQLException exception) {
             exception.printStackTrace();
             sendError(exchange, 500, "Database operation failed");
+
         } catch (Exception exception) {
             exception.printStackTrace();
             sendError(exchange, 500, "Internal server error");
         }
     }
 
-   
-    
     private void handleCancellation(
-        HttpExchange exchange,
-        UUID executionId
-) throws IOException, SQLException {
+            HttpExchange exchange,
+            UUID executionId
+    ) throws IOException, SQLException {
 
-    if (cancellationService == null) {
-        sendError(exchange, 501, "Workflow cancellation is not configured");
-        return;
+        if (cancellationService == null) {
+            sendError(
+                    exchange,
+                    501,
+                    "Workflow cancellation is not configured"
+            );
+            return;
+        }
+
+        try {
+            WorkflowCancellationService.CancellationResult result =
+                    cancellationService.cancel(executionId);
+
+            int responseStatus = "CANCELLING".equals(result.status())
+                    ? 202
+                    : 200;
+
+            sendJson(exchange, responseStatus, result);
+
+        } catch (WorkflowExecutionNotFoundException exception) {
+            sendError(exchange, 404, exception.getMessage());
+
+        } catch (WorkflowCancellationConflictException exception) {
+            sendError(exchange, 409, exception.getMessage());
+        }
     }
 
-    try {
-        WorkflowCancellationService.CancellationResult result =
-                cancellationService.cancel(executionId);
+    private void handlePause(
+            HttpExchange exchange,
+            UUID executionId
+    ) throws IOException, SQLException {
 
-        int responseStatus = "CANCELLING".equals(result.status())
-                ? 202
-                : 200;
+        if (pauseService == null) {
+            sendError(
+                    exchange,
+                    501,
+                    "Workflow pause is not configured"
+            );
+            return;
+        }
 
-        sendJson(exchange, responseStatus, result);
+        try {
+            WorkflowPauseService.PauseResult result =
+                    pauseService.pause(executionId);
 
-    } catch (WorkflowExecutionNotFoundException exception) {
-        sendError(exchange, 404, exception.getMessage());
+            int responseStatus = "PAUSING".equals(result.status())
+                    ? 202
+                    : 200;
 
-    } catch (WorkflowCancellationConflictException exception) {
-        sendError(exchange, 409, exception.getMessage());
+            sendJson(exchange, responseStatus, result);
+
+        } catch (WorkflowPauseNotFoundException exception) {
+            sendError(exchange, 404, exception.getMessage());
+
+        } catch (WorkflowPauseConflictException exception) {
+            sendError(exchange, 409, exception.getMessage());
+        }
     }
-}
 
-private void handleSubmission(HttpExchange exchange)
-        throws IOException, SQLException {
+    private void handleResume(
+            HttpExchange exchange,
+            UUID executionId
+    ) throws IOException, SQLException {
 
-    String requestBody;
+        if (pauseService == null) {
+            sendError(
+                    exchange,
+                    501,
+                    "Workflow resume is not configured"
+            );
+            return;
+        }
 
-    try {
-        requestBody = readRequestBody(exchange.getRequestBody());
-    } catch (RequestTooLargeException exception) {
-        sendError(exchange, 413, exception.getMessage());
-        return;
+        try {
+            WorkflowPauseService.PauseResult result =
+                    pauseService.resume(executionId);
+
+            sendJson(exchange, 200, result);
+
+        } catch (WorkflowPauseNotFoundException exception) {
+            sendError(exchange, 404, exception.getMessage());
+
+        } catch (WorkflowPauseConflictException exception) {
+            sendError(exchange, 409, exception.getMessage());
+        }
     }
 
-    String idempotencyKey = exchange.getRequestHeaders()
-            .getFirst("Idempotency-Key");
+    private void handleSubmission(HttpExchange exchange)
+            throws IOException, SQLException {
 
-    try {
-        WorkflowSubmissionService.SubmissionResult result =
-                submissionService.submit(requestBody, idempotencyKey);
+        String requestBody;
 
-        sendJson(exchange, 202, result);
+        try {
+            requestBody = readRequestBody(exchange.getRequestBody());
 
-    } catch (com.workflow.api.service.IdempotencyConflictException exception) {
+        } catch (RequestTooLargeException exception) {
+            sendError(exchange, 413, exception.getMessage());
+            return;
+        }
 
-        sendError(exchange, 409, exception.getMessage());
+        String idempotencyKey = exchange.getRequestHeaders()
+                .getFirst("Idempotency-Key");
 
-    } catch (com.workflow.core.exception.WorkflowParseException
-             | com.workflow.core.exception.InvalidWorkflowException
-             | IllegalArgumentException exception) {
+        try {
+            String timeoutHeader = exchange.getRequestHeaders()
+                    .getFirst("Workflow-Timeout-Millis");
 
-        sendError(exchange, 400, exception.getMessage());
+            Duration timeout = null;
+
+            if (timeoutHeader != null && !timeoutHeader.isBlank()) {
+                try {
+                    long timeoutMillis =
+                            Long.parseLong(timeoutHeader.trim());
+
+                    if (timeoutMillis <= 0) {
+                        throw new IllegalArgumentException(
+                                "Workflow-Timeout-Millis must be greater than zero"
+                        );
+                    }
+
+                    timeout = Duration.ofMillis(timeoutMillis);
+
+                } catch (NumberFormatException exception) {
+                    throw new IllegalArgumentException(
+                            "Workflow-Timeout-Millis must be a valid integer",
+                            exception
+                    );
+                }
+            }
+
+            String traceparent = exchange.getRequestHeaders()
+           .getFirst("traceparent");
+
+            String tracestate = exchange.getRequestHeaders()
+             .getFirst("tracestate");
+
+            WorkflowSubmissionService.SubmissionResult result =
+               submissionService.submit(
+                requestBody,
+                idempotencyKey,
+                timeout,
+                traceparent,
+                tracestate
+        );
+            sendJson(exchange, 202, result);
+
+        } catch (com.workflow.api.service.IdempotencyConflictException exception) {
+            sendError(exchange, 409, exception.getMessage());
+
+        } catch (com.workflow.core.exception.WorkflowParseException
+                 | com.workflow.core.exception.InvalidWorkflowException
+                 | IllegalArgumentException exception) {
+
+            sendError(exchange, 400, exception.getMessage());
+        }
     }
-}
-
 
     private void handleWorkflowQuery(
             HttpExchange exchange,
@@ -304,8 +454,10 @@ private void handleSubmission(HttpExchange exchange)
             int status,
             String message
     ) throws IOException {
+
         sendJson(exchange, status, Map.of(
-                "error", message == null ? "Request failed" : message
+                "error",
+                message == null ? "Request failed" : message
         ));
     }
 

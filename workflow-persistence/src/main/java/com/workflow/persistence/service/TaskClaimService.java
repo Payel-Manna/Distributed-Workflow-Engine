@@ -152,6 +152,11 @@ public class TaskClaimService {
                         return Optional.empty();
                     }
 
+                    if (isDeadlineExpired(workflow, now)) {
+                                connection.commit();
+                               return Optional.empty();
+                     }
+
                     /*
                      * STEP 2:
                      * Find a READY task only inside this workflow.
@@ -173,61 +178,46 @@ public class TaskClaimService {
 
                 } else if (workflowExecutionRepository != null) {
 
-                    /*
-                     * GLOBAL PRODUCTION CLAIM
-                     *
-                     * STEP 1:
-                     * Discover a candidate without locking its task row.
-                     */
-                    Optional<TaskExecutionData> candidate =
-                            taskExecutionRepository.findNextEligibleReadyTask(
-                                    connection,
-                                    now
-                            );
+    /*
+     * GLOBAL FAIR CLAIM
+     *
+     * STEP 1:
+     * Select and lock the least-recently-scheduled eligible workflow.
+     */
+    WorkflowExecutionData workflow =
+            workflowExecutionRepository
+                    .findNextSchedulableWorkflow(
+                            connection,
+                            now
+                    )
+                    .orElse(null);
 
-                    if (candidate.isEmpty()) {
-                        connection.commit();
-                        return Optional.empty();
-                    }
+    if (workflow == null) {
+        connection.commit();
+        return Optional.empty();
+    }
 
-                    UUID workflowExecutionId =
-                            candidate.get().workflowExecutionId();
+    UUID workflowExecutionId = workflow.id();
 
-                    /*
-                     * STEP 2:
-                     * Lock the workflow before locking the task.
-                     */
-                    WorkflowExecutionData workflow =
-                            workflowExecutionRepository.findByIdForUpdate(
-                                    connection,
-                                    workflowExecutionId
-                            ).orElse(null);
+    /*
+     * STEP 2:
+     * Select the highest-priority eligible task in that workflow.
+     */
+    Optional<TaskExecutionData> lockedTask =
+            taskExecutionRepository.findNextEligibleReadyTaskForUpdate(
+                    connection,
+                    now,
+                    workflowExecutionId
+            );
 
-                    if (workflow == null
-                            || !isClaimableWorkflowStatus(workflow.status())) {
+    if (lockedTask.isEmpty()) {
+        connection.commit();
+        return Optional.empty();
+    }
 
-                        connection.commit();
-                        return Optional.empty();
-                    }
+    task = lockedTask.get();
 
-                    /*
-                     * STEP 3:
-                     * Re-query inside the locked workflow.
-                     */
-                    Optional<TaskExecutionData> lockedTask =
-                            taskExecutionRepository
-                                    .findNextEligibleReadyTaskForUpdate(
-                                            connection,
-                                            now,
-                                            workflowExecutionId
-                                    );
 
-                    if (lockedTask.isEmpty()) {
-                        connection.commit();
-                        return Optional.empty();
-                    }
-
-                    task = lockedTask.get();
 
                 } else {
 
@@ -269,7 +259,8 @@ public class TaskClaimService {
                                 task.outputJson(),
                                 null,
                                 task.version() + 1,
-                                null
+                                null,
+                                task.priority()
                         );
 
                 boolean taskUpdated =
@@ -326,6 +317,18 @@ public class TaskClaimService {
                 );
 
                 taskAttemptRepository.save(connection, attempt);
+
+                /*
+ * Record this workflow's scheduling turn in the same transaction.
+ * This does not modify the workflow's optimistic-lock version.
+ */
+if (workflowExecutionRepository != null) {
+    workflowExecutionRepository.markScheduled(
+            connection,
+            task.workflowExecutionId(),
+            now
+    );
+}
 
                 /*
                  * STEP 8:
@@ -408,21 +411,22 @@ public class TaskClaimService {
         }
 
         WorkflowExecutionData updatedWorkflow =
-                new WorkflowExecutionData(
-                        workflow.id(),
-                        workflow.workflowId(),
-                        "RUNNING",
-                        workflow.definitionJson(),
-                        workflow.createdAt(),
-                        workflow.startedAt() == null
-                                ? now
-                                : workflow.startedAt(),
-                        null,
-                        updatedMaximum,
-                        workflow.version() + 1,
-                        workflow.idempotencyKey(),
-                        workflow.requestHash()
-                );
+        new WorkflowExecutionData(
+                workflow.id(),
+                workflow.workflowId(),
+                "RUNNING",
+                workflow.definitionJson(),
+                workflow.createdAt(),
+                workflow.startedAt() == null
+                        ? now
+                        : workflow.startedAt(),
+                null,
+                workflow.deadlineAt(), // ADD THIS
+                updatedMaximum,
+                workflow.version() + 1,
+                workflow.idempotencyKey(),
+                workflow.requestHash()
+        );
 
         boolean updated = workflowExecutionRepository.update(
                 connection,
@@ -437,6 +441,15 @@ public class TaskClaimService {
             );
         }
     }
+
+    private static boolean isDeadlineExpired(
+        WorkflowExecutionData workflow,
+        Instant now
+) {
+    Instant deadlineAt = workflow.deadlineAt();
+
+    return deadlineAt != null && !now.isBefore(deadlineAt);
+}
 
     private static boolean isClaimableWorkflowStatus(String status) {
         return "CREATED".equals(status)

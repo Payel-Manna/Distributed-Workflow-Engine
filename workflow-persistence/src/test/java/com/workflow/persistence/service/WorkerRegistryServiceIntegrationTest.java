@@ -52,13 +52,19 @@ class WorkerRegistryServiceIntegrationTest {
     }
     
     @AfterEach
-    void cleanUp() throws Exception {
+void cleanUp() throws Exception {
+    try {
         IntegrationTestCleanup.deleteFixtures(
-            connectionFactory,
-            Set.of(),
-            createdWorkerIds
-       );
-   }
+                connectionFactory,
+                Set.of(),
+                createdWorkerIds
+        );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
+    }
+}
 
     @Test
     void shouldRegisterAndRetrieveWorker() throws Exception {

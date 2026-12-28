@@ -86,7 +86,49 @@ public final class DistributedWorkflowLifecycleService {
 
             return;
         }
+        
 
+                 /*
+         * PAUSING prevents downstream task activation.
+         * Running tasks are allowed to finish normally.
+         */
+        if ("PAUSING".equals(workflow.status())) {
+
+            boolean hasRunningTasks = tasks.stream()
+                    .anyMatch(task -> "RUNNING".equals(task.status()));
+
+            if (hasRunningTasks) {
+                return;
+            }
+
+            boolean allTerminal = tasks.stream()
+                    .allMatch(task -> isTerminalTask(task.status()));
+
+            if (allTerminal) {
+                boolean hasFailure = tasks.stream()
+                        .anyMatch(task ->
+                                "FAILED".equals(task.status())
+                                        || "BLOCKED".equals(task.status())
+                        );
+
+                updateWorkflow(
+                        connection,
+                        workflow,
+                        hasFailure ? "FAILED" : "COMPLETED",
+                        now
+                );
+            } else {
+                updateWorkflow(
+                        connection,
+                        workflow,
+                        "PAUSED",
+                        null
+                );
+            }
+
+            return;
+        }
+        
         if ("FAILED".equals(updatedTask.status())) {
             taskRepository.blockDependentTasks(
                     connection,
@@ -151,22 +193,22 @@ public final class DistributedWorkflowLifecycleService {
     ) throws SQLException {
 
         WorkflowExecutionData updated =
-                new WorkflowExecutionData(
-                        current.id(),
-                        current.workflowId(),
-                        status,
-                        current.definitionJson(),
-                        current.createdAt(),
-                        current.startedAt() == null
-                                ? current.createdAt()
-                                : current.startedAt(),
-                        completedAt,
-                        current.maxObservedConcurrency(),
-                        current.version() + 1,
-                        current.idempotencyKey(),
-                        current.requestHash()
-                );
-
+        new WorkflowExecutionData(
+                current.id(),
+                current.workflowId(),
+                status,
+                current.definitionJson(),
+                current.createdAt(),
+                current.startedAt() == null
+                        ? current.createdAt()
+                        : current.startedAt(),
+                completedAt,
+                current.deadlineAt(),
+                current.maxObservedConcurrency(),
+                current.version() + 1,
+                current.idempotencyKey(),
+                current.requestHash()
+        );
         boolean success = workflowRepository.update(
                 connection,
                 updated,

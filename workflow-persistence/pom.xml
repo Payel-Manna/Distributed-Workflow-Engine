@@ -17,6 +17,11 @@
     <artifactId>workflow-persistence</artifactId>
 
     <dependencies>
+        <dependency>
+            <groupId>com.workflow</groupId>
+            <artifactId>workflow-messaging</artifactId>
+            <version>${project.version}</version>
+        </dependency>
         
         <dependency>
             <groupId>com.workflow</groupId>
@@ -71,7 +76,24 @@
     <artifactId>jackson-databind</artifactId>
     <version>2.18.2</version>
 </dependency>
+  
+      <dependency>
+    <groupId>com.zaxxer</groupId>
+    <artifactId>HikariCP</artifactId>
+    <version>6.2.1</version>
+</dependency>
 
+<dependency>
+    <groupId>ch.qos.logback</groupId>
+    <artifactId>logback-classic</artifactId>
+    <version>1.5.18</version>
+</dependency>
+
+<dependency>
+    <groupId>net.logstash.logback</groupId>
+    <artifactId>logstash-logback-encoder</artifactId>
+    <version>8.1</version>
+</dependency>
 
     </dependencies>
 

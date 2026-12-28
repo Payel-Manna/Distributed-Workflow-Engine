@@ -7,6 +7,7 @@ import com.workflow.persistence.model.TaskAttemptData;
 import com.workflow.persistence.model.TaskExecutionData;
 import com.workflow.persistence.model.WorkflowExecutionData;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -15,6 +16,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -34,6 +36,11 @@ class PostgresTaskAttemptRepositoryTest {
     private final PostgresTaskAttemptRepository attemptRepository =
             new PostgresTaskAttemptRepository(connectionFactory);
 
+   
+   @AfterEach
+void tearDown() {
+    connectionFactory.close();
+}
     @Test
     void shouldSaveAndRetrieveTaskAttempts() throws Exception {
 

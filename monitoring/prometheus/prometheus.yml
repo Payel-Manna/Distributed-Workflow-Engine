@@ -9,3 +9,13 @@ scrape_configs:
     static_configs:
       - targets:
           - host.docker.internal:9464
+
+  - job_name: workflow-api-container
+    static_configs:
+      - targets: [api:9465]
+
+  - job_name: workflow-worker-container
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 9464

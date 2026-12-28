@@ -22,6 +22,86 @@ services:
       timeout: 5s
       retries: 10
 
+  # Application stack: docker compose --profile app up --build
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    profiles: [app]
+    hostname: rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: [app]
+    restart: unless-stopped
+    ports:
+      - "16686:16686"
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.114.0
+    profiles: [app]
+    restart: unless-stopped
+    command: ["--config=/etc/otel/collector.yml"]
+    volumes:
+      - ./monitoring/otel/collector.yml:/etc/otel/collector.yml:ro
+    depends_on:
+      - jaeger
+
+  api:
+    build:
+      context: .
+      target: api
+    profiles: [app]
+    restart: unless-stopped
+    environment: &app-env
+      WORKFLOW_DB_URL: jdbc:postgresql://postgres:5432/workflow_engine_demo
+      WORKFLOW_DB_USERNAME: workflow_user
+      WORKFLOW_DB_PASSWORD: workflow_password
+      WORKFLOW_RABBITMQ_URI: amqp://guest:guest@rabbitmq:5672
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "8080:8080"
+    depends_on: &app-depends
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      target: worker
+    profiles: [app]
+    restart: unless-stopped
+    stop_grace_period: 70s
+    deploy:
+      replicas: 3
+    environment:
+      <<: *app-env
+      WORKFLOW_MAX_CONCURRENCY: "2"
+    depends_on: *app-depends
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9464/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
   prometheus:
     image: prom/prometheus:v3.1.0
     container_name: workflow-prometheus
@@ -68,3 +148,4 @@ volumes:
   workflow_postgres_data:
   prometheus_data:
   grafana_data:
+  rabbitmq_data:

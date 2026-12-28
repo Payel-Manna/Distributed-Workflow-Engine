@@ -18,6 +18,10 @@ import com.workflow.persistence.repository.WorkerLeaseRepository;
 import com.workflow.persistence.serializer.WorkflowDefinitionSerializer;
 import com.workflow.worker.model.WorkerLease;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -25,19 +29,21 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 public final class WorkerCrashRecoveryService {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(WorkerCrashRecoveryService.class);
+
+    private static final List<String> RECOVERY_MDC_KEYS = List.of(
+            "workflowId", "workflowExecutionId", "taskId",
+            "taskExecutionId", "workerId", "traceId");
 
     private static final String RECOVERY_ERROR =
             "Worker lease expired before task completion";
 
     private static final String CANCELLATION_MESSAGE =
             "Workflow cancellation requested; worker lease expired";
-
-    private static final Logger LOGGER =
-            Logger.getLogger(WorkerCrashRecoveryService.class.getName());
 
     private final DatabaseConnectionFactory connectionFactory;
     private final WorkerLeaseRepository leaseRepository;
@@ -108,9 +114,12 @@ public final class WorkerCrashRecoveryService {
         int recoveryErrors = 0;
 
         for (WorkerLeaseData candidate : candidates) {
-
             try {
                 RecoveryOutcome outcome = recoverOne(candidate, now);
+
+                if (metrics != null && outcome != RecoveryOutcome.SKIPPED) {
+                    metrics.taskRecovered();
+                }
 
                 if (metrics != null) {
                     switch (outcome) {
@@ -122,7 +131,8 @@ public final class WorkerCrashRecoveryService {
                             metrics.leaseExpired();
                             metrics.taskFailed();
                         }
-                        case CANCELLED, LEASE_ONLY -> metrics.leaseExpired();
+                        case CANCELLED, LEASE_ONLY ->
+                                metrics.leaseExpired();
                         case SKIPPED -> {
                             // No lease was recovered.
                         }
@@ -142,15 +152,28 @@ public final class WorkerCrashRecoveryService {
                     case SKIPPED -> skipped++;
                 }
 
-            } catch (SQLException | RuntimeException exception) {
+                if (outcome != RecoveryOutcome.SKIPPED) {
+                    LOGGER.info(
+                            "Worker lease recovery completed: leaseId={}, "
+                                    + "taskExecutionId={}, outcome={}",
+                            candidate.id(),
+                            candidate.taskExecutionId(),
+                            outcome
+                    );
+                }
 
+            } catch (SQLException | RuntimeException exception) {
                 recoveryErrors++;
 
-                LOGGER.log(
-                        Level.SEVERE,
-                        "Failed to recover lease: " + candidate.id(),
+                LOGGER.error(
+                        "Failed to recover worker lease: leaseId={}, "
+                                + "taskExecutionId={}",
+                        candidate.id(),
+                        candidate.taskExecutionId(),
                         exception
                 );
+            } finally {
+                RECOVERY_MDC_KEYS.forEach(MDC::remove);
             }
         }
 
@@ -170,7 +193,6 @@ public final class WorkerCrashRecoveryService {
     ) throws SQLException {
 
         try (Connection connection = connectionFactory.getConnection()) {
-
             connection.setAutoCommit(false);
 
             try {
@@ -251,6 +273,18 @@ public final class WorkerCrashRecoveryService {
             );
         }
 
+        MDC.put("workflowId", workflow.workflowId());
+        MDC.put("workflowExecutionId", workflow.id().toString());
+        MDC.put("taskId", task.taskId());
+        MDC.put("taskExecutionId", task.id().toString());
+        MDC.put("workerId", candidate.workerId().toString());
+
+        // W3C traceparent is version-traceId-spanId-flags.
+        String traceparent = workflow.traceparent();
+        if (traceparent != null && traceparent.length() == 55) {
+            MDC.put("traceId", traceparent.substring(3, 35));
+        }
+
         // Step 3: Lock lease THIRD.
         WorkerLeaseData currentLease =
                 leaseRepository.findByIdForUpdate(
@@ -270,6 +304,63 @@ public final class WorkerCrashRecoveryService {
                     "Lease/task execution relationship is inconsistent: "
                             + currentLease.id()
             );
+        }
+
+        /*
+         * A workflow deadline can expire before the API deadline monitor
+         * transitions its status to CANCELLING.
+         *
+         * Enforce the deadline here as well, inside the recovery transaction,
+         * so an expired task is never retried.
+         */
+        WorkflowExecutionData recoveryWorkflow = workflow;
+
+        Instant deadlineAt = workflow.deadlineAt();
+
+        boolean deadlineExpired = deadlineAt != null
+                && !now.isBefore(deadlineAt);
+
+        boolean workflowIsTerminal =
+                "COMPLETED".equals(workflow.status())
+                        || "FAILED".equals(workflow.status())
+                        || "CANCELLED".equals(workflow.status());
+
+        if (deadlineExpired
+                && !workflowIsTerminal
+                && !"CANCELLING".equals(workflow.status())) {
+
+            WorkflowExecutionData cancellingWorkflow =
+                    new WorkflowExecutionData(
+                            workflow.id(),
+                            workflow.workflowId(),
+                            "CANCELLING",
+                            workflow.definitionJson(),
+                            workflow.createdAt(),
+                            workflow.startedAt(),
+                            workflow.completedAt(),
+                            workflow.deadlineAt(),
+                            workflow.maxObservedConcurrency(),
+                            workflow.version() + 1,
+                            workflow.idempotencyKey(),
+                            workflow.requestHash(),
+                            workflow.traceparent(),
+                            workflow.tracestate()
+                    );
+
+            boolean updated = workflowExecutionRepository.update(
+                    connection,
+                    cancellingWorkflow,
+                    workflow.version()
+            );
+
+            if (!updated) {
+                throw new SQLException(
+                        "Could not transition expired workflow to "
+                                + "CANCELLING: " + workflow.id()
+                );
+            }
+
+            recoveryWorkflow = cancellingWorkflow;
         }
 
         // Step 4: Lock the running attempt.
@@ -296,10 +387,18 @@ public final class WorkerCrashRecoveryService {
 
             expireLease(connection, currentLease, now);
 
-            if ("CANCELLING".equals(workflow.status())) {
+            if ("PAUSING".equals(recoveryWorkflow.status())) {
+                finalizePauseIfComplete(
+                        connection,
+                        recoveryWorkflow,
+                        workflowExecutionId
+                );
+            }
+
+            if ("CANCELLING".equals(recoveryWorkflow.status())) {
                 finalizeCancellationIfComplete(
                         connection,
-                        workflow,
+                        recoveryWorkflow,
                         workflowExecutionId,
                         now
                 );
@@ -321,12 +420,12 @@ public final class WorkerCrashRecoveryService {
          * An abandoned task in a CANCELLING workflow must never be
          * returned to READY or marked FAILED.
          */
-        if ("CANCELLING".equals(workflow.status())
-                || "CANCELLED".equals(workflow.status())) {
+        if ("CANCELLING".equals(recoveryWorkflow.status())
+                || "CANCELLED".equals(recoveryWorkflow.status())) {
 
             return recoverCancelledTask(
                     connection,
-                    workflow,
+                    recoveryWorkflow,
                     task,
                     runningAttempt,
                     currentLease,
@@ -341,7 +440,7 @@ public final class WorkerCrashRecoveryService {
          */
         WorkflowDefinition definition =
                 definitionSerializer.deserialize(
-                        workflow.definitionJson()
+                        recoveryWorkflow.definitionJson()
                 );
 
         TaskDefinition taskDefinition = definition.tasks()
@@ -350,8 +449,8 @@ public final class WorkerCrashRecoveryService {
                 .findFirst()
                 .orElseThrow(() ->
                         new SQLException(
-                                "Task definition not found in persisted workflow: "
-                                        + task.taskId()
+                                "Task definition not found in persisted "
+                                        + "workflow: " + task.taskId()
                         )
                 );
 
@@ -372,7 +471,6 @@ public final class WorkerCrashRecoveryService {
         TaskExecutionData updatedTask;
 
         if (canRetry) {
-
             long delayMillis = retryPolicy.delayBeforeNextAttempt(
                     runningAttempt.attemptNumber()
             );
@@ -390,11 +488,11 @@ public final class WorkerCrashRecoveryService {
                     task.outputJson(),
                     RECOVERY_ERROR,
                     task.version() + 1,
-                    nextRetryAt
+                    nextRetryAt,
+                    task.priority()
             );
 
         } else {
-
             Instant startedAt = task.startedAt() != null
                     ? task.startedAt()
                     : runningAttempt.startedAt();
@@ -410,7 +508,8 @@ public final class WorkerCrashRecoveryService {
                     task.outputJson(),
                     RECOVERY_ERROR,
                     task.version() + 1,
-                    null
+                    null,
+                    task.priority()
             );
         }
 
@@ -481,7 +580,8 @@ public final class WorkerCrashRecoveryService {
                 task.outputJson(),
                 CANCELLATION_MESSAGE,
                 task.version() + 1,
-                null
+                null,
+                task.priority()
         );
 
         boolean taskUpdated = taskExecutionRepository.update(
@@ -547,10 +647,13 @@ public final class WorkerCrashRecoveryService {
                         workflow.createdAt(),
                         workflow.startedAt(),
                         now,
+                        workflow.deadlineAt(),
                         workflow.maxObservedConcurrency(),
                         workflow.version() + 1,
                         workflow.idempotencyKey(),
-                        workflow.requestHash()
+                        workflow.requestHash(),
+                        workflow.traceparent(),
+                        workflow.tracestate()
                 );
 
         boolean updated = workflowExecutionRepository.update(
@@ -562,6 +665,61 @@ public final class WorkerCrashRecoveryService {
         if (!updated) {
             throw new SQLException(
                     "Could not finalize workflow cancellation: "
+                            + workflowExecutionId
+            );
+        }
+    }
+
+    /**
+     * Transitions PAUSING -> PAUSED when no RUNNING tasks remain.
+     */
+    private void finalizePauseIfComplete(
+            Connection connection,
+            WorkflowExecutionData workflow,
+            UUID workflowExecutionId
+    ) throws SQLException {
+
+        if (!"PAUSING".equals(workflow.status())) {
+            return;
+        }
+
+        int runningTasks =
+                taskExecutionRepository.countRunningByWorkflowExecutionId(
+                        connection,
+                        workflowExecutionId
+                );
+
+        if (runningTasks > 0) {
+            return;
+        }
+
+        WorkflowExecutionData pausedWorkflow =
+                new WorkflowExecutionData(
+                        workflow.id(),
+                        workflow.workflowId(),
+                        "PAUSED",
+                        workflow.definitionJson(),
+                        workflow.createdAt(),
+                        workflow.startedAt(),
+                        null,
+                        workflow.deadlineAt(),
+                        workflow.maxObservedConcurrency(),
+                        workflow.version() + 1,
+                        workflow.idempotencyKey(),
+                        workflow.requestHash(),
+                        workflow.traceparent(),
+                        workflow.tracestate()
+                );
+
+        boolean updated = workflowExecutionRepository.update(
+                connection,
+                pausedWorkflow,
+                workflow.version()
+        );
+
+        if (!updated) {
+            throw new SQLException(
+                    "Could not finalize workflow pause: "
                             + workflowExecutionId
             );
         }
@@ -631,15 +789,15 @@ public final class WorkerCrashRecoveryService {
     }
 
     private void rollbackQuietly(
-        Connection connection,
-        Throwable originalException
-) {
-    try {
-        connection.rollback();
-    } catch (SQLException rollbackException) {
-        originalException.addSuppressed(rollbackException);
+            Connection connection,
+            Throwable originalException
+    ) {
+        try {
+            connection.rollback();
+        } catch (SQLException rollbackException) {
+            originalException.addSuppressed(rollbackException);
+        }
     }
-}
 
     private enum RecoveryOutcome {
         RETRIED,

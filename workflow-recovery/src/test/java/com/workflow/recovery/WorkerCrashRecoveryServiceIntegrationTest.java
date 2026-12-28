@@ -20,6 +20,8 @@ import com.workflow.persistence.repository.postgres.PostgresWorkerRepository;
 import com.workflow.persistence.repository.postgres.PostgresWorkflowExecutionRepository;
 import com.workflow.persistence.serializer.WorkflowDefinitionSerializer;
 import com.workflow.persistence.service.WorkerLeaseService;
+import com.workflow.observability.WorkflowMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 import com.workflow.worker.model.Worker;
 import com.workflow.worker.model.WorkerLease;
@@ -63,6 +65,9 @@ class WorkerCrashRecoveryServiceIntegrationTest {
     private final Set<UUID> workflowExecutionIds = new HashSet<>();
     private final Set<UUID> workerIds = new HashSet<>();
 
+    private SimpleMeterRegistry metricsRegistry;
+    private WorkflowMetrics metrics;
+
     @BeforeEach
     void setUp() {
 
@@ -96,63 +101,82 @@ class WorkerCrashRecoveryServiceIntegrationTest {
 
         WorkflowDefinitionSerializer serializer =
                 new WorkflowDefinitionSerializer(new ObjectMapper());
-
+    
+        metricsRegistry = new SimpleMeterRegistry();
+        metrics = new WorkflowMetrics(metricsRegistry);        
         recoveryService = new WorkerCrashRecoveryService(
                 connectionFactory,
                 leaseRepository,
                 taskRepository,
                 attemptRepository,
                 workflowRepository,
-                serializer
+                serializer,
+                metrics
         );
 
         
     }
-
+    
     @AfterEach
 void cleanUp() throws SQLException {
+    try {
+        if (connectionFactory != null) {
+            try (Connection connection = connectionFactory.getConnection()) {
+                connection.setAutoCommit(false);
 
-    try (Connection connection = connectionFactory.getConnection()) {
-        connection.setAutoCommit(false);
+                try {
+                    try (PreparedStatement statement =
+                                 connection.prepareStatement(
+                                         "DELETE FROM workflow_executions WHERE id = ?"
+                                 )) {
 
-        try {
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM workflow_executions WHERE id = ?")) {
+                        for (UUID id : workflowExecutionIds) {
+                            statement.setObject(1, id);
+                            statement.addBatch();
+                        }
 
-                for (UUID id : workflowExecutionIds) {
-                    statement.setObject(1, id);
-                    statement.addBatch();
-                }
+                        if (!workflowExecutionIds.isEmpty()) {
+                            statement.executeBatch();
+                        }
+                    }
 
-                if (!workflowExecutionIds.isEmpty()) {
-                    statement.executeBatch();
+                    try (PreparedStatement statement =
+                                 connection.prepareStatement(
+                                         "DELETE FROM workers WHERE id = ?"
+                                 )) {
+
+                        for (UUID id : workerIds) {
+                            statement.setObject(1, id);
+                            statement.addBatch();
+                        }
+
+                        if (!workerIds.isEmpty()) {
+                            statement.executeBatch();
+                        }
+                    }
+
+                    connection.commit();
+
+                } catch (SQLException | RuntimeException exception) {
+                    connection.rollback();
+                    throw exception;
                 }
             }
-
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM workers WHERE id = ?")) {
-
-                for (UUID id : workerIds) {
-                    statement.setObject(1, id);
-                    statement.addBatch();
-                }
-
-                if (!workerIds.isEmpty()) {
-                    statement.executeBatch();
-                }
-            }
-
-            connection.commit();
-
-        } catch (SQLException | RuntimeException exception) {
-            connection.rollback();
-            throw exception;
         }
     } finally {
         workflowExecutionIds.clear();
         workerIds.clear();
+
+        if (metricsRegistry != null) {
+            metricsRegistry.close();
+        }
+
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
 }
+
     // --------------------------------------------------
     // TEST 1: Retry when attempts remain
     // --------------------------------------------------
@@ -175,6 +199,13 @@ void cleanUp() throws SQLException {
         assertEquals(1, summary.retriedTasks());
         assertEquals(0, summary.failedTasks());
         assertEquals(0, summary.skippedLeases());
+
+        assertEquals(
+        1.0,
+        metricsRegistry.get("worker.task.recoveries")
+                .counter()
+                .count()
+        );
 
         // Verify task was reset to READY.
         TaskExecutionData task = taskRepository
@@ -366,6 +397,14 @@ void cleanUp() throws SQLException {
 
             // Exactly one process must recover the lease.
             assertEquals(1, totalRecovered);
+             
+            assertEquals(
+        1.0,
+        metricsRegistry.get("worker.task.recoveries")
+                .counter()
+                .count(),
+        "A lease recovered by two competing processes must count only once"
+);
 
             // Exactly one retry must be scheduled.
             assertEquals(1, totalRetried);

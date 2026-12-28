@@ -112,7 +112,11 @@ class WorkflowExecutionPersistenceIntegrationTest {
 
             statement.setObject(1, workflowExecutionId);
             statement.executeUpdate();
+        }finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
         }
+    }
     }
 
     // ==================================================

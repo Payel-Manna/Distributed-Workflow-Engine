@@ -73,7 +73,12 @@ class WorkflowPersistenceServiceTest {
 
             statement.setObject(1, workflowExecutionId);
             statement.executeUpdate();
+        }finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
         }
+    }
+
     }
 
     @Test

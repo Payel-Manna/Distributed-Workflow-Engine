@@ -7,6 +7,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Optional;
 import java.util.UUID;
+import java.time.Instant;
+import java.util.List;
 
 public interface WorkflowExecutionRepository {
 
@@ -46,4 +48,28 @@ public interface WorkflowExecutionRepository {
             Connection connection,
             String idempotencyKey
     ) throws SQLException;
+
+    List<WorkflowExecutionData> findExpiredActiveWorkflows(
+        Instant now,
+        int limit
+) throws SQLException;
+
+default Optional<WorkflowExecutionData> findNextSchedulableWorkflow(
+        Connection connection,
+        Instant now
+) throws SQLException {
+    throw new UnsupportedOperationException(
+            "Fair workflow scheduling is not supported by this repository"
+    );
+}
+
+default void markScheduled(
+        Connection connection,
+        UUID workflowExecutionId,
+        Instant scheduledAt
+) throws SQLException {
+    throw new UnsupportedOperationException(
+            "Fair workflow scheduling is not supported by this repository"
+    );
+}
 }

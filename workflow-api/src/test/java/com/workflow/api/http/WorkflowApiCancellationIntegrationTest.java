@@ -119,8 +119,8 @@ class WorkflowApiCancellationIntegrationTest {
     }
 
     @AfterEach
-    void cleanUp() throws SQLException {
-
+void cleanUp() throws SQLException {
+    try {
         if (apiServer != null) {
             apiServer.close();
         }
@@ -141,7 +141,12 @@ class WorkflowApiCancellationIntegrationTest {
 
             statement.executeBatch();
         }
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
+}
 
     @Test
     void shouldImmediatelyCancelCreatedWorkflow() throws Exception {

@@ -16,12 +16,12 @@
 
     <modules>
     <module>workflow-core</module>
-    <module>workflow-api</module>
     <module>workflow-worker</module>
     <module>workflow-observability</module>
-    <module>workflow-persistence</module>
     <module>workflow-messaging</module>
+    <module>workflow-persistence</module>
     <module>workflow-recovery</module>
+    <module>workflow-api</module>
 </modules>
 
     <properties>
@@ -29,6 +29,9 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <junit.version>5.11.4</junit.version>
         <jackson.version>2.18.2</jackson.version>
+        <!-- Integration tests never touch the development database.
+             Override with -Dworkflow.test.db.url=... -->
+        <workflow.test.db.url>jdbc:postgresql://127.0.0.1:5433/workflow_engine_test</workflow.test.db.url>
     </properties>
 
     <dependencyManagement>
@@ -67,6 +70,11 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.5.2</version>
+                    <configuration>
+                        <environmentVariables>
+                            <WORKFLOW_DB_URL>${workflow.test.db.url}</WORKFLOW_DB_URL>
+                        </environmentVariables>
+                    </configuration>
                 </plugin>
             </plugins>
         </pluginManagement>

@@ -42,9 +42,10 @@ public class PostgresTaskExecutionRepository
                 output_json,
                 failure_message,
                 version,
-                next_retry_at
+                next_retry_at,
+                priority
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?)
             """;
 
     private static final String FIND_BY_ID_SQL = """
@@ -59,7 +60,8 @@ public class PostgresTaskExecutionRepository
                 output_json,
                 failure_message,
                 version,
-                next_retry_at
+                next_retry_at,
+               priority
             FROM task_executions
             WHERE id = ?
             """;
@@ -76,7 +78,8 @@ public class PostgresTaskExecutionRepository
                 output_json,
                 failure_message,
                 version,
-                next_retry_at
+                next_retry_at,
+               priority
             FROM task_executions
             WHERE id = ?
             FOR UPDATE
@@ -94,7 +97,8 @@ public class PostgresTaskExecutionRepository
                 output_json,
                 failure_message,
                 version,
-                next_retry_at
+                next_retry_at,
+               priority
             FROM task_executions
             WHERE workflow_execution_id = ?
             ORDER BY task_id
@@ -110,6 +114,7 @@ public class PostgresTaskExecutionRepository
                 output_json = CAST(? AS jsonb),
                 failure_message = ?,
                 next_retry_at = ?,
+                priority = ?,
                 version = version + 1
             WHERE id = ?
               AND version = ?
@@ -126,11 +131,12 @@ public class PostgresTaskExecutionRepository
                output_json,
                failure_message,
                version,
-               next_retry_at
+               next_retry_at,
+               priority
         FROM task_executions
         WHERE status = 'READY'
           AND (next_retry_at IS NULL OR next_retry_at <= ?)
-        ORDER BY next_retry_at NULLS FIRST, id
+        ORDER BY priority DESC, created_at ASC, id ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
         """;
@@ -156,7 +162,8 @@ private static final String FIND_BY_WORKFLOW_ID_FOR_UPDATE_SQL = """
             output_json,
             failure_message,
             version,
-            next_retry_at
+            next_retry_at,
+               priority
         FROM task_executions
         WHERE workflow_execution_id = ?
         ORDER BY task_id
@@ -246,11 +253,12 @@ private static final String BLOCK_DEPENDENT_TASKS_SQL = """
             output_json,
             failure_message,
             version,
-            next_retry_at
+            next_retry_at,
+               priority
         FROM task_executions
         WHERE status = 'READY'
           AND (next_retry_at IS NULL OR next_retry_at <= ?)
-        ORDER BY next_retry_at NULLS FIRST, id
+        ORDER BY priority DESC, created_at ASC, id ASC
         LIMIT 1
         """;
 
@@ -266,12 +274,13 @@ private static final String BLOCK_DEPENDENT_TASKS_SQL = """
             output_json,
             failure_message,
             version,
-            next_retry_at
+            next_retry_at,
+               priority
         FROM task_executions
         WHERE workflow_execution_id = ?
           AND status = 'READY'
           AND (next_retry_at IS NULL OR next_retry_at <= ?)
-        ORDER BY next_retry_at NULLS FIRST, id
+        ORDER BY priority DESC, created_at ASC, id ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
         """;
@@ -538,6 +547,7 @@ public int countRunningByWorkflowExecutionId(
             statement.setString(9, taskExecution.failureMessage());
             statement.setLong(10, taskExecution.version());
             setInstant(statement, 11, taskExecution.nextRetryAt());
+            statement.setInt(12, taskExecution.priority());
 
             statement.executeUpdate();
         }
@@ -719,9 +729,10 @@ public Optional<TaskExecutionData> findNextEligibleReadyTaskForUpdate(
 
         statement.setString(6, taskExecution.failureMessage());
         setInstant(statement, 7, taskExecution.nextRetryAt());
+        statement.setInt(8, taskExecution.priority());
 
-        statement.setObject(8, taskExecution.id());
-        statement.setLong(9, expectedVersion);
+        statement.setObject(9, taskExecution.id());
+        statement.setLong(10, expectedVersion);
     }
 
     private TaskExecutionData mapRow(ResultSet resultSet)
@@ -738,7 +749,8 @@ public Optional<TaskExecutionData> findNextEligibleReadyTaskForUpdate(
                 resultSet.getString("output_json"),
                 resultSet.getString("failure_message"),
                 resultSet.getLong("version"),
-                getInstant(resultSet, "next_retry_at")
+                getInstant(resultSet, "next_retry_at"),
+                resultSet.getInt("priority")
         );
     }
 

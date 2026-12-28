@@ -48,11 +48,17 @@ class WorkerLeaseExpirationMonitorIntegrationTest {
 
     @AfterEach
 void cleanUp() throws Exception {
-    IntegrationTestCleanup.deleteFixtures(
-            connectionFactory,
-            createdWorkflowIds,
-            createdWorkerIds
-    );
+    try {
+        IntegrationTestCleanup.deleteFixtures(
+                connectionFactory,
+                createdWorkflowIds,
+                createdWorkerIds
+        );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
+    }
 }
 
     @BeforeEach

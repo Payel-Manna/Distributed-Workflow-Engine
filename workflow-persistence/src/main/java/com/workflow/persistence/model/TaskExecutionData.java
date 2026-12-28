@@ -1,4 +1,3 @@
-
 package com.workflow.persistence.model;
 
 import java.time.Instant;
@@ -15,7 +14,8 @@ public record TaskExecutionData(
         String outputJson,
         String failureMessage,
         long version,
-        Instant nextRetryAt
+        Instant nextRetryAt,
+        int priority
 ) {
 
     public TaskExecutionData {
@@ -26,34 +26,51 @@ public record TaskExecutionData(
         }
 
         if (taskId == null || taskId.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Task ID cannot be empty"
-            );
+            throw new IllegalArgumentException("Task ID cannot be empty");
         }
 
         if (status == null || status.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Status cannot be empty"
-            );
+            throw new IllegalArgumentException("Status cannot be empty");
         }
 
         if (durationMillis != null && durationMillis < 0) {
-            throw new IllegalArgumentException(
-                    "Duration cannot be negative"
-            );
+            throw new IllegalArgumentException("Duration cannot be negative");
         }
 
         if (version < 0) {
-            throw new IllegalArgumentException(
-                    "Version cannot be negative"
-            );
+            throw new IllegalArgumentException("Version cannot be negative");
         }
     }
 
-    /**
-     * Backward-compatible constructor.
-     * Existing tasks have no scheduled retry deadline.
-     */
+    public TaskExecutionData(
+            UUID id,
+            UUID workflowExecutionId,
+            String taskId,
+            String status,
+            Instant startedAt,
+            Instant completedAt,
+            Long durationMillis,
+            String outputJson,
+            String failureMessage,
+            long version,
+            Instant nextRetryAt
+    ) {
+        this(
+                id,
+                workflowExecutionId,
+                taskId,
+                status,
+                startedAt,
+                completedAt,
+                durationMillis,
+                outputJson,
+                failureMessage,
+                version,
+                nextRetryAt,
+                0
+        );
+    }
+
     public TaskExecutionData(
             UUID id,
             UUID workflowExecutionId,
@@ -77,7 +94,8 @@ public record TaskExecutionData(
                 outputJson,
                 failureMessage,
                 version,
-                null
+                null,
+                0
         );
     }
 }

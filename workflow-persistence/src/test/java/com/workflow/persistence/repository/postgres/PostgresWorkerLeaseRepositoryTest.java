@@ -12,6 +12,7 @@ import com.workflow.persistence.repository.WorkerLeaseRepository;
 import com.workflow.worker.model.Worker;
 import com.workflow.persistence.mapper.WorkerMapper;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -27,7 +28,35 @@ class PostgresWorkerLeaseRepositoryTest {
 
     private DatabaseConnectionFactory connectionFactory;
     private WorkerLeaseRepository repository;
+    
+    @AfterEach
+void tearDown() throws Exception {
+    if (connectionFactory == null) {
+        return;
+    }
+    try (var connection = connectionFactory.getConnection()) {
+        // Workflow deletion cascades to tasks and leases; workers go last.
+        for (UUID id : createdWorkflowIds) {
+            delete(connection, "DELETE FROM workflow_executions WHERE id = ?", id);
+        }
+        for (UUID id : createdWorkerIds) {
+            delete(connection, "DELETE FROM workers WHERE id = ?", id);
+        }
+    } finally {
+        connectionFactory.close();
+    }
+}
 
+    private final java.util.List<UUID> createdWorkflowIds = new java.util.ArrayList<>();
+    private final java.util.List<UUID> createdWorkerIds = new java.util.ArrayList<>();
+
+    private static void delete(java.sql.Connection connection, String sql, UUID id)
+            throws java.sql.SQLException {
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, id);
+            statement.executeUpdate();
+        }
+    }
     @BeforeEach
     void setUp() {
         DatabaseMigrator.migrate();
@@ -269,6 +298,7 @@ void shouldFindExpiredActiveLeases() throws Exception {
 
 new PostgresWorkerRepository(connectionFactory)
         .save(WorkerMapper.toData(secondWorker));
+createdWorkerIds.add(secondWorker.id());
 
 var secondLease = com.workflow.worker.model.WorkerLease.acquire(
         fixture.taskExecutionId(),
@@ -311,6 +341,7 @@ var secondLease = com.workflow.worker.model.WorkerLease.acquire(
 
         new PostgresWorkflowExecutionRepository(connectionFactory)
                 .save(workflow);
+        createdWorkflowIds.add(workflowExecutionId);
 
         TaskExecutionData task = new TaskExecutionData(
                 taskExecutionId,
@@ -336,6 +367,7 @@ var secondLease = com.workflow.worker.model.WorkerLease.acquire(
 
         new PostgresWorkerRepository(connectionFactory)
                 .save(WorkerMapper.toData(worker));
+        createdWorkerIds.add(worker.id());
 
         return new Fixture(
                 taskExecutionId,

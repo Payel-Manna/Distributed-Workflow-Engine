@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
+
 public final class PostgresWorkflowLifecycleListener
         implements WorkflowLifecycleListener {
 
@@ -65,7 +66,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.outputJson(),
                 current.failureMessage(),
                 current.version() + 1,
-                current.nextRetryAt()
+                current.nextRetryAt(),
+                current.priority()
         ));
     }
 
@@ -82,7 +84,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.outputJson(),
                 null,
                 current.version() + 1,
-                current.nextRetryAt()
+                current.nextRetryAt(),
+                current.priority()
         ));
     }
 
@@ -108,7 +111,8 @@ public final class PostgresWorkflowLifecycleListener
                 outputJson,
                 null,
                 current.version() + 1,
-                null
+                null,
+                current.priority()
         ));
     }
 
@@ -130,7 +134,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.outputJson(),
                 failureMessage,
                 current.version() + 1,
-                null
+                null,
+                current.priority()
         ));
     }
 
@@ -147,7 +152,8 @@ public final class PostgresWorkflowLifecycleListener
                 current.outputJson(),
                 current.failureMessage(),
                 current.version() + 1,
-                null
+                null,
+                current.priority()
         ));
     }
 

@@ -1,6 +1,7 @@
 
 package com.workflow.persistence.service;
 
+import com.workflow.observability.WorkflowMetrics;
 import com.workflow.worker.model.Worker;
 
 import java.sql.SQLException;
@@ -12,7 +13,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import com.workflow.observability.WorkflowMetrics;
 
 public class WorkerRuntime {
 
@@ -22,6 +22,7 @@ public class WorkerRuntime {
     private final String hostname;
     private final Duration heartbeatInterval;
     private final WorkflowMetrics metrics;
+    private final int maxConcurrency;
 
     private final Object lifecycleLock = new Object();
 
@@ -34,39 +35,81 @@ public class WorkerRuntime {
     private final AtomicReference<SQLException> heartbeatFailure =
             new AtomicReference<>();
 
-   public WorkerRuntime(
-        WorkerRegistryService registryService,
-        WorkerExecutionLoop executionLoop,
-        String workerName,
-        String hostname,
-        Duration heartbeatInterval
-) {
-    this(
-            registryService,
-            executionLoop,
-            workerName,
-            hostname,
-            heartbeatInterval,
-            null
-    );
-}
-public WorkerRuntime(
-        WorkerRegistryService registryService,
-        WorkerExecutionLoop executionLoop,
-        String workerName,
-        String hostname,
-        Duration heartbeatInterval,
-        WorkflowMetrics metrics
-) {
-    this.registryService = Objects.requireNonNull(registryService);
-    this.executionLoop = Objects.requireNonNull(executionLoop);
-    this.workerName = Objects.requireNonNull(workerName);
-    this.hostname = Objects.requireNonNull(hostname);
-    this.heartbeatInterval = Objects.requireNonNull(heartbeatInterval);
-    this.metrics = metrics;
+    /**
+     * Backward-compatible constructor.
+     * Defaults to one concurrent task.
+     */
+    public WorkerRuntime(
+            WorkerRegistryService registryService,
+            WorkerExecutionLoop executionLoop,
+            String workerName,
+            String hostname,
+            Duration heartbeatInterval
+    ) {
+        this(
+                registryService,
+                executionLoop,
+                workerName,
+                hostname,
+                heartbeatInterval,
+                null,
+                1
+        );
+    }
 
-    validatePositive(heartbeatInterval, "Heartbeat interval");
-}
+    /**
+     * Backward-compatible constructor with metrics.
+     * Defaults to one concurrent task.
+     */
+    public WorkerRuntime(
+            WorkerRegistryService registryService,
+            WorkerExecutionLoop executionLoop,
+            String workerName,
+            String hostname,
+            Duration heartbeatInterval,
+            WorkflowMetrics metrics
+    ) {
+        this(
+                registryService,
+                executionLoop,
+                workerName,
+                hostname,
+                heartbeatInterval,
+                metrics,
+                1
+        );
+    }
+
+    /**
+     * Constructor supporting configurable task concurrency.
+     */
+    public WorkerRuntime(
+            WorkerRegistryService registryService,
+            WorkerExecutionLoop executionLoop,
+            String workerName,
+            String hostname,
+            Duration heartbeatInterval,
+            WorkflowMetrics metrics,
+            int maxConcurrency
+    ) {
+        this.registryService = Objects.requireNonNull(registryService);
+        this.executionLoop = Objects.requireNonNull(executionLoop);
+        this.workerName = Objects.requireNonNull(workerName);
+        this.hostname = Objects.requireNonNull(hostname);
+        this.heartbeatInterval = Objects.requireNonNull(heartbeatInterval);
+        this.metrics = metrics;
+
+        if (maxConcurrency <= 0) {
+            throw new IllegalArgumentException(
+                    "Maximum concurrency must be positive"
+            );
+        }
+
+        this.maxConcurrency = maxConcurrency;
+
+        validatePositive(heartbeatInterval, "Heartbeat interval");
+    }
+
     /**
      * Starts the worker runtime.
      *
@@ -79,6 +122,10 @@ public WorkerRuntime(
 
         validatePositive(leaseDuration, "Lease duration");
         validatePositive(idlePollInterval, "Idle poll interval");
+
+        if (metrics != null) {
+    metrics.setWorkerCapacity(maxConcurrency);
+}
 
         synchronized (lifecycleLock) {
             if (started) {
@@ -104,30 +151,22 @@ public WorkerRuntime(
         workerId = worker.id();
 
         if (metrics != null) {
-    metrics.workerRegistered();
-}
-
+            metrics.workerRegistered();
+        }
 
         startHeartbeatScheduler();
 
         Throwable executionFailure = null;
 
         try {
-            while (!stopRequested) {
+            executionLoop.run(
+                    worker.id(),
+                    leaseDuration,
+                    idlePollInterval,
+                    maxConcurrency
+            );
 
-                boolean executed = executionLoop.runOnce(
-                        worker.id(),
-                        leaseDuration
-                );
-
-                if (!executed && !stopRequested) {
-                    TimeUnit.MILLISECONDS.sleep(
-                            idlePollInterval.toMillis()
-                    );
-                }
-            }
-
-        } catch (SQLException | InterruptedException |
+        } catch (SQLException | 
                  RuntimeException | Error exception) {
 
             executionFailure = exception;
@@ -139,9 +178,10 @@ public WorkerRuntime(
 
             try {
                 registryService.stop(worker.id());
+
                 if (metrics != null) {
                     metrics.workerStopped();
-             }
+                }
 
             } catch (SQLException cleanupException) {
 
@@ -171,10 +211,12 @@ public WorkerRuntime(
     /**
      * Requests graceful shutdown.
      *
-     * An already-running task is allowed to finish.
+     * New tasks will no longer be claimed.
+     * Already-running tasks are allowed to finish.
      */
     public void stop() {
         stopRequested = true;
+        executionLoop.stop();
     }
 
     public boolean isRunning() {
@@ -185,6 +227,10 @@ public WorkerRuntime(
 
     public UUID getWorkerId() {
         return workerId;
+    }
+
+    public int getMaxConcurrency() {
+        return maxConcurrency;
     }
 
     private void startHeartbeatScheduler() {
@@ -218,26 +264,36 @@ public WorkerRuntime(
         }
 
         try {
-            registryService.heartbeat(
-                    currentWorkerId,
-                    Instant.now()
-            );
+    registryService.heartbeat(
+            currentWorkerId,
+            Instant.now()
+    );
 
-        } catch (Exception exception) {
+    if (metrics != null) {
+        metrics.heartbeatSucceeded();
+    }
 
-            SQLException failure = exception instanceof SQLException sqlException
+} catch (Exception exception) {
+
+    SQLException failure =
+            exception instanceof SQLException sqlException
                     ? sqlException
                     : new SQLException(
                             "Worker heartbeat failed",
                             exception
                     );
 
-            heartbeatFailure.compareAndSet(null, failure);
-
-            // Stop claiming new tasks.
-            // The currently executing task is allowed to finish.
-            stopRequested = true;
+    if (heartbeatFailure.compareAndSet(null, failure)) {
+        if (metrics != null) {
+            metrics.heartbeatFailed();
         }
+    }
+
+    // Stop claiming new tasks.
+    // Allow currently executing tasks to finish.
+    stopRequested = true;
+    executionLoop.stop();
+}
     }
 
     private void shutdownHeartbeatScheduler() {
@@ -267,8 +323,10 @@ public WorkerRuntime(
     ) {
         Objects.requireNonNull(duration, name + " cannot be null");
 
-        if (duration.isZero() || duration.isNegative()
+        if (duration.isZero()
+                || duration.isNegative()
                 || duration.toMillis() <= 0) {
+
             throw new IllegalArgumentException(
                     name + " must be at least 1 millisecond"
             );

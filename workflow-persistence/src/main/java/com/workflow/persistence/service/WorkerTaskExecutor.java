@@ -11,6 +11,7 @@ import com.workflow.core.model.RetryPolicy;
 import com.workflow.core.model.TaskDefinition;
 import com.workflow.core.model.WorkflowDefinition;
 import com.workflow.observability.WorkflowMetrics;
+import com.workflow.observability.WorkflowTracing;
 import com.workflow.persistence.connection.DatabaseConnectionFactory;
 import com.workflow.persistence.mapper.WorkerLeaseMapper;
 import com.workflow.persistence.model.TaskAttemptData;
@@ -26,6 +27,14 @@ import com.workflow.persistence.repository.WorkerLeaseRepository;
 import com.workflow.persistence.serializer.WorkflowDefinitionSerializer;
 import com.workflow.worker.model.WorkerLease;
 
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Scope;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -40,6 +49,9 @@ import java.util.concurrent.TimeUnit;
 
 public class WorkerTaskExecutor {
 
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(WorkerTaskExecutor.class);
+
     private final DatabaseConnectionFactory connectionFactory;
     private final WorkflowExecutionRepository workflowRepository;
     private final TaskExecutionRepository taskRepository;
@@ -51,9 +63,14 @@ public class WorkerTaskExecutor {
     private final Map<String, TaskHandler> handlers;
     private final LeaseRenewalService leaseRenewalService;
     private final WorkflowMetrics metrics;
+    private final WorkflowTracing tracing;
+
     private final DistributedWorkflowLifecycleService workflowLifecycleService;
     private final WorkflowCancellationMonitor cancellationMonitor;
 
+    /**
+     * Backward-compatible constructor without metrics or tracing.
+     */
     public WorkerTaskExecutor(
             DatabaseConnectionFactory connectionFactory,
             WorkflowExecutionRepository workflowRepository,
@@ -77,10 +94,14 @@ public class WorkerTaskExecutor {
                 definitionSerializer,
                 objectMapper,
                 handlers,
+                null,
                 null
         );
     }
 
+    /**
+     * Backward-compatible constructor with metrics but without tracing.
+     */
     public WorkerTaskExecutor(
             DatabaseConnectionFactory connectionFactory,
             WorkflowExecutionRepository workflowRepository,
@@ -94,6 +115,39 @@ public class WorkerTaskExecutor {
             Map<String, TaskHandler> handlers,
             WorkflowMetrics metrics
     ) {
+        this(
+                connectionFactory,
+                workflowRepository,
+                taskRepository,
+                dependencyRepository,
+                attemptRepository,
+                leaseRepository,
+                workerLeaseService,
+                definitionSerializer,
+                objectMapper,
+                handlers,
+                metrics,
+                null
+        );
+    }
+
+    /**
+     * Full constructor with optional metrics and distributed tracing.
+     */
+    public WorkerTaskExecutor(
+            DatabaseConnectionFactory connectionFactory,
+            WorkflowExecutionRepository workflowRepository,
+            TaskExecutionRepository taskRepository,
+            TaskDependencyRepository dependencyRepository,
+            TaskAttemptRepository attemptRepository,
+            WorkerLeaseRepository leaseRepository,
+            WorkerLeaseService workerLeaseService,
+            WorkflowDefinitionSerializer definitionSerializer,
+            ObjectMapper objectMapper,
+            Map<String, TaskHandler> handlers,
+            WorkflowMetrics metrics,
+            WorkflowTracing tracing
+    ) {
         this.connectionFactory = Objects.requireNonNull(connectionFactory);
         this.workflowRepository = Objects.requireNonNull(workflowRepository);
         this.taskRepository = Objects.requireNonNull(taskRepository);
@@ -104,6 +158,9 @@ public class WorkerTaskExecutor {
         this.objectMapper = Objects.requireNonNull(objectMapper);
         this.handlers = Map.copyOf(handlers);
 
+        this.metrics = metrics;
+        this.tracing = tracing;
+
         this.workflowLifecycleService =
                 new DistributedWorkflowLifecycleService(
                         workflowRepository,
@@ -111,13 +168,12 @@ public class WorkerTaskExecutor {
                 );
 
         this.leaseRenewalService = new LeaseRenewalService(
-                Objects.requireNonNull(workerLeaseService)
+                Objects.requireNonNull(workerLeaseService),
+                metrics
         );
 
         this.cancellationMonitor =
                 new WorkflowCancellationMonitor(workflowRepository);
-
-        this.metrics = metrics;
     }
 
     /**
@@ -131,9 +187,6 @@ public class WorkerTaskExecutor {
 
     /**
      * Deterministic execution, primarily useful for tests.
-     *
-     * Uses the supplied timestamp consistently for lease validation,
-     * task completion, attempt completion, and retry scheduling.
      */
     public TaskExecutionData execute(
             TaskClaim claim,
@@ -145,23 +198,30 @@ public class WorkerTaskExecutor {
         return executeInternal(claim, now, false);
     }
 
-    /**
-     * Executes one task that has already been claimed by a worker.
-     *
-     * Lease renewal starts immediately so that database preparation
-     * and dependency loading are also covered.
-     *
-     * Workflow cancellation is monitored independently from lease renewal.
-     * The handler receives a shared cancellation token through TaskContext.
-     *
-     * The handler executes outside the database transaction.
-     * Task, attempt, lease, and workflow lifecycle updates are
-     * persisted atomically.
-     *
-     * Handler failures are persisted and do not escape this method.
-     * Infrastructure and persistence failures are propagated.
-     */
     private TaskExecutionData executeInternal(
+            TaskClaim claim,
+            Instant suppliedCompletionTime,
+            boolean captureActualCompletionTime
+    ) throws SQLException {
+
+        if (metrics != null) {
+            metrics.taskExecutionStarted();
+        }
+
+        try {
+            return executeInternalMeasured(
+                    claim,
+                    suppliedCompletionTime,
+                    captureActualCompletionTime
+            );
+        } finally {
+            if (metrics != null) {
+                metrics.taskExecutionFinished();
+            }
+        }
+    }
+
+    private TaskExecutionData executeInternalMeasured(
             TaskClaim claim,
             Instant suppliedCompletionTime,
             boolean captureActualCompletionTime
@@ -176,7 +236,6 @@ public class WorkerTaskExecutor {
                 leaseRenewalService.start(claim);
 
         try {
-
             WorkflowExecutionData workflowExecution =
                     workflowRepository.findById(
                             claimedTask.workflowExecutionId()
@@ -186,6 +245,98 @@ public class WorkerTaskExecutor {
                                             + claimedTask.workflowExecutionId()
                             )
                     );
+
+            Span taskSpan = tracing == null
+                    ? null
+                    : tracing.startSpan(
+                            "workflow.task.execute",
+                            workflowExecution.traceparent(),
+                            workflowExecution.tracestate()
+                    );
+
+            try {
+                return executeWithTracing(
+                        claim,
+                        claimedTask,
+                        workflowExecution,
+                        taskSpan,
+                        renewalSession,
+                        suppliedCompletionTime,
+                        captureActualCompletionTime
+                );
+            } finally {
+                MDC.clear();
+
+                if (taskSpan != null) {
+                    taskSpan.end();
+                }
+            }
+
+        } finally {
+            // Always release renewal resources.
+            renewalSession.stop();
+        }
+    }
+
+    /**
+     * Executes the task with its tracing context active across:
+     * dependency loading, handler execution, and outcome persistence.
+     */
+    private TaskExecutionData executeWithTracing(
+            TaskClaim claim,
+            TaskExecutionData claimedTask,
+            WorkflowExecutionData workflowExecution,
+            Span taskSpan,
+            LeaseRenewalService.Session renewalSession,
+            Instant suppliedCompletionTime,
+            boolean captureActualCompletionTime
+    ) throws SQLException {
+
+        try (Scope ignored = taskSpan == null
+                ? null
+                : taskSpan.makeCurrent()) {
+
+            populateLoggingContext(
+                    claim,
+                    claimedTask,
+                    workflowExecution,
+                    taskSpan
+            );
+
+            if (taskSpan != null) {
+                taskSpan.setAttribute(
+                        "workflow.id",
+                        workflowExecution.workflowId()
+                );
+                taskSpan.setAttribute(
+                        "workflow.execution.id",
+                        workflowExecution.id().toString()
+                );
+                taskSpan.setAttribute(
+                        "task.id",
+                        claimedTask.taskId()
+                );
+                taskSpan.setAttribute(
+                        "task.execution.id",
+                        claimedTask.id().toString()
+                );
+                taskSpan.setAttribute(
+                        "worker.id",
+                        claim.lease().workerId().toString()
+                );
+                taskSpan.setAttribute(
+                        "task.attempt",
+                        (long) claim.attempt().attemptNumber()
+                );
+            }
+
+            LOGGER.info(
+                    "Task execution started: workflowExecutionId={}, taskId={}, attempt={}, workerId={}",
+                    workflowExecution.id(),
+                    claimedTask.taskId(),
+                    claim.attempt().attemptNumber(),
+                    claim.lease().workerId()
+            );
 
             WorkflowDefinition definition =
                     definitionSerializer.deserialize(
@@ -224,8 +375,6 @@ public class WorkerTaskExecutor {
 
             /*
              * Monitor workflow status while the handler executes.
-             * If the API changes the workflow status to CANCELLING,
-             * the monitor signals this task's shared cancellation token.
              */
             try (WorkflowCancellationMonitor.Session cancellationSession =
                          cancellationMonitor.start(
@@ -234,10 +383,10 @@ public class WorkerTaskExecutor {
                          )) {
 
                 try {
-
                     context.throwIfCancellationRequested();
 
-                    TaskHandler handler = handlers.get(claimedTask.taskId());
+                    TaskHandler handler =
+                            handlers.get(claimedTask.taskId());
 
                     if (handler == null) {
                         throw new IllegalStateException(
@@ -258,7 +407,6 @@ public class WorkerTaskExecutor {
                     failure = exception;
 
                 } finally {
-
                     if (metrics != null) {
                         metrics.recordTaskDuration(
                                 System.nanoTime() - taskStartNanos,
@@ -266,6 +414,11 @@ public class WorkerTaskExecutor {
                         );
                     }
                 }
+            }
+
+            if (failure != null && taskSpan != null) {
+                taskSpan.recordException(failure);
+                taskSpan.setStatus(StatusCode.ERROR);
             }
 
             /*
@@ -295,13 +448,35 @@ public class WorkerTaskExecutor {
                     cancellationRequested
             );
 
-            if (metrics != null) {
+            if (cancellationRequested) {
+                LOGGER.info(
+                        "Task execution cancelled: workflowExecutionId={}, taskId={}, attempt={}",
+                        workflowExecution.id(),
+                        claimedTask.taskId(),
+                        claim.attempt().attemptNumber()
+                );
+            } else if (failure == null) {
+                LOGGER.info(
+                        "Task execution completed: workflowExecutionId={}, taskId={}, attempt={}",
+                        workflowExecution.id(),
+                        claimedTask.taskId(),
+                        claim.attempt().attemptNumber()
+                );
+            } else {
+                LOGGER.warn(
+                        "Task execution failed: workflowExecutionId={}, taskId={}, attempt={}, retryScheduled={}",
+                        workflowExecution.id(),
+                        claimedTask.taskId(),
+                        claim.attempt().attemptNumber(),
+                        "READY".equals(updatedTask.status())
+                );
+            }
 
+            if (metrics != null) {
                 if (cancellationRequested) {
                     // Cancellation is neither success nor ordinary failure.
                 } else if (failure == null) {
                     metrics.taskCompleted();
-
                 } else {
                     metrics.taskFailed();
 
@@ -313,11 +488,50 @@ public class WorkerTaskExecutor {
 
             return updatedTask;
 
-        } finally {
+        } catch (SQLException | RuntimeException | Error exception) {
+            if (taskSpan != null) {
+                taskSpan.recordException(exception);
+                taskSpan.setStatus(StatusCode.ERROR);
+            }
 
-            // Ensure renewal resources stop even if preparation or
-            // persistence throws an exception.
-            renewalSession.stop();
+            throw exception;
+        }
+    }
+
+    private void populateLoggingContext(
+            TaskClaim claim,
+            TaskExecutionData claimedTask,
+            WorkflowExecutionData workflowExecution,
+            Span taskSpan
+    ) {
+        MDC.put("workflowId", workflowExecution.workflowId());
+        MDC.put(
+                "workflowExecutionId",
+                workflowExecution.id().toString()
+        );
+        MDC.put("taskId", claimedTask.taskId());
+        MDC.put(
+                "taskExecutionId",
+                claimedTask.id().toString()
+        );
+        MDC.put(
+                "workerId",
+                claim.lease().workerId().toString()
+        );
+        MDC.put(
+                "attemptNumber",
+                Integer.toString(claim.attempt().attemptNumber())
+        );
+
+        if (taskSpan != null) {
+            MDC.put(
+                    "traceId",
+                    taskSpan.getSpanContext().getTraceId()
+            );
+            MDC.put(
+                    "spanId",
+                    taskSpan.getSpanContext().getSpanId()
+            );
         }
     }
 
@@ -400,12 +614,10 @@ public class WorkerTaskExecutor {
         if (outputJson == null
                 || outputJson.isBlank()
                 || "null".equals(outputJson)) {
-
             return Map.of();
         }
 
         try {
-
             Map<String, Object> outputs = objectMapper.readValue(
                     outputJson,
                     new TypeReference<Map<String, Object>>() {}
@@ -414,7 +626,6 @@ public class WorkerTaskExecutor {
             return outputs == null ? Map.of() : outputs;
 
         } catch (Exception exception) {
-
             throw new IllegalStateException(
                     "Could not deserialize dependency outputs",
                     exception
@@ -442,13 +653,11 @@ public class WorkerTaskExecutor {
         if (succeeded && !cancellationRequested) {
 
             try {
-
                 outputJson = objectMapper.writeValueAsString(
                         result.outputs()
                 );
 
             } catch (Exception exception) {
-
                 throw new IllegalStateException(
                         "Could not serialize task outputs",
                         exception
@@ -456,7 +665,6 @@ public class WorkerTaskExecutor {
             }
 
         } else if (!cancellationRequested) {
-
             failureMessage = failure.getClass().getSimpleName()
                     + ": " + String.valueOf(failure.getMessage());
         }
@@ -502,7 +710,8 @@ public class WorkerTaskExecutor {
                     claimedTask.outputJson(),
                     "Workflow cancellation requested",
                     claimedTask.version() + 1,
-                    null
+                    null,
+                    claimedTask.priority()
             );
 
         } else if (succeeded) {
@@ -518,7 +727,8 @@ public class WorkerTaskExecutor {
                     outputJson,
                     null,
                     claimedTask.version() + 1,
-                    null
+                    null,
+                    claimedTask.priority()
             );
 
         } else {
@@ -548,13 +758,14 @@ public class WorkerTaskExecutor {
                     claimedTask.outputJson(),
                     failureMessage,
                     claimedTask.version() + 1,
-                    retryAt
+                    retryAt,
+                    claimedTask.priority()
             );
         }
 
         /*
-         * Persist the task, attempt, lease, and workflow lifecycle
-         * changes in one transaction.
+         * Persist task, attempt, lease, and workflow lifecycle changes
+         * in one transaction.
          */
         try (Connection connection = connectionFactory.getConnection()) {
 
@@ -608,7 +819,6 @@ public class WorkerTaskExecutor {
 
                 if (!currentLease.workerId().equals(
                         claimedAttemptWorkerId(claim))) {
-
                     throw new SQLException(
                             "Worker does not own this lease"
                     );
@@ -616,7 +826,6 @@ public class WorkerTaskExecutor {
 
                 if (!currentLease.leaseToken().equals(
                         claim.lease().leaseToken())) {
-
                     throw new SQLException(
                             "Lease token does not match the claimed lease"
                     );
@@ -661,11 +870,6 @@ public class WorkerTaskExecutor {
                     );
                 }
 
-                /*
-                 * The lifecycle service handles CANCELLING specially:
-                 * it will not activate downstream tasks and will finalize
-                 * the workflow when the last running task exits.
-                 */
                 workflowLifecycleService.afterTaskOutcome(
                         connection,
                         claimedTask.workflowExecutionId(),
@@ -678,7 +882,6 @@ public class WorkerTaskExecutor {
                 return updatedTask;
 
             } catch (SQLException | RuntimeException exception) {
-
                 rollbackQuietly(connection, exception);
                 throw exception;
             }
@@ -693,13 +896,9 @@ public class WorkerTaskExecutor {
             Connection connection,
             Throwable originalException
     ) {
-
         try {
-
             connection.rollback();
-
         } catch (SQLException rollbackException) {
-
             originalException.addSuppressed(rollbackException);
         }
     }

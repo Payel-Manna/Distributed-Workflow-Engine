@@ -1,4 +1,3 @@
-
 package com.workflow.persistence.service;
 
 import java.sql.SQLException;
@@ -7,6 +6,11 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class WorkerExecutionLoop {
 
@@ -15,7 +19,8 @@ public class WorkerExecutionLoop {
 
     private final Object lifecycleLock = new Object();
 
-    private boolean stopRequested = false;
+    private boolean stopRequested;
+    private boolean wakeRequested;
     private Thread runnerThread;
 
     public WorkerExecutionLoop(
@@ -33,9 +38,6 @@ public class WorkerExecutionLoop {
         );
     }
 
-    /**
-     * Executes one global polling cycle.
-     */
     public boolean runOnce(
             UUID workerId,
             Duration leaseDuration
@@ -43,19 +45,11 @@ public class WorkerExecutionLoop {
 
         validate(workerId, leaseDuration);
 
-        Optional<TaskClaim> claim = pollingService.pollOnce(
-                workerId,
-                Instant.now(),
-                leaseDuration
+        return executeClaim(
+                pollingService.pollOnce(workerId, Instant.now(), leaseDuration)
         );
-
-        return executeClaim(claim);
     }
 
-    /**
-     * Executes one polling cycle restricted to a specific workflow.
-     * Primarily useful for workflow-scoped execution and integration tests.
-     */
     public boolean runOnce(
             UUID workerId,
             Duration leaseDuration,
@@ -69,14 +63,14 @@ public class WorkerExecutionLoop {
                 "Workflow execution ID cannot be null"
         );
 
-        Optional<TaskClaim> claim = pollingService.pollOnce(
-                workerId,
-                Instant.now(),
-                leaseDuration,
-                workflowExecutionId
+        return executeClaim(
+                pollingService.pollOnce(
+                        workerId,
+                        Instant.now(),
+                        leaseDuration,
+                        workflowExecutionId
+                )
         );
-
-        return executeClaim(claim);
     }
 
     private boolean executeClaim(Optional<TaskClaim> claim)
@@ -91,7 +85,7 @@ public class WorkerExecutionLoop {
     }
 
     /**
-     * Continuously polls globally until stop() is requested.
+     * Backwards-compatible sequential execution.
      */
     public void run(
             UUID workerId,
@@ -99,8 +93,30 @@ public class WorkerExecutionLoop {
             Duration idlePollInterval
     ) throws SQLException {
 
+        run(workerId, leaseDuration, idlePollInterval, 1);
+    }
+
+    /**
+     * Runs a bounded number of tasks concurrently.
+     *
+     * The coordinator reserves a slot before claiming a task.
+     * Therefore, no claimed task waits in an execution queue.
+     */
+    public void run(
+            UUID workerId,
+            Duration leaseDuration,
+            Duration idlePollInterval,
+            int maxConcurrency
+    ) throws SQLException {
+
         validate(workerId, leaseDuration);
         validate(idlePollInterval, "Idle poll interval");
+
+        if (maxConcurrency <= 0) {
+            throw new IllegalArgumentException(
+                    "Maximum concurrency must be positive"
+            );
+        }
 
         synchronized (lifecycleLock) {
             if (runnerThread != null) {
@@ -113,31 +129,131 @@ public class WorkerExecutionLoop {
             runnerThread = Thread.currentThread();
         }
 
+        Semaphore availableSlots = new Semaphore(maxConcurrency);
+
+        ExecutorService taskPool = Executors.newFixedThreadPool(
+                maxConcurrency,
+                runnable -> {
+                    Thread thread = new Thread(
+                            runnable,
+                            "workflow-task-" + workerId
+                    );
+                    thread.setDaemon(false);
+                    return thread;
+                }
+        );
+
+        AtomicReference<SQLException> executionFailure =
+                new AtomicReference<>();
+
         try {
             while (true) {
 
-                Optional<TaskClaim> claim = claimNextTaskIfRunning(
-                        workerId,
-                        leaseDuration
-                );
+                SQLException failure = executionFailure.get();
 
-                if (claim.isEmpty()) {
-                    if (isStopRequested()) {
+                if (failure != null) {
+                    break;
+                }
+
+                if (isStopRequested()) {
+                    if (availableSlots.availablePermits() == maxConcurrency) {
                         break;
                     }
 
-                    waitForNextPoll(idlePollInterval);
+                    waitForActiveTasks();
                     continue;
                 }
 
-                taskExecutor.execute(claim.get());
+                // Reserve capacity BEFORE claiming a task.
+                if (!availableSlots.tryAcquire()) {
+                    waitForNextPoll(Duration.ofMillis(10));
+                    continue;
+                }
+
+                Optional<TaskClaim> claim;
+
+                try {
+                    claim = claimNextTaskIfRunning(
+                            workerId,
+                            leaseDuration
+                    );
+                } catch (SQLException exception) {
+                    availableSlots.release();
+                    throw exception;
+                }
+
+                if (claim.isEmpty()) {
+                    availableSlots.release();
+
+                    if (!isStopRequested()) {
+                        waitForWorkOrNextPoll(idlePollInterval);
+                    }
+
+                    continue;
+                }
+
+                TaskClaim taskClaim = claim.get();
+
+                try {
+                    taskPool.execute(() -> {
+                        try {
+                            taskExecutor.execute(taskClaim);
+                        } catch (SQLException exception) {
+                            executionFailure.compareAndSet(
+                                    null,
+                                    exception
+                            );
+                            stop();
+                        } catch (RuntimeException | Error exception) {
+                            executionFailure.compareAndSet(
+                                    null,
+                                    new SQLException(
+                                            "Task execution failed unexpectedly",
+                                            exception
+                                    )
+                            );
+                            stop();
+                        } finally {
+                            availableSlots.release();
+
+                            synchronized (lifecycleLock) {
+                                lifecycleLock.notifyAll();
+                            }
+                        }
+                    });
+                } catch (RuntimeException exception) {
+                    availableSlots.release();
+                    throw exception;
+                }
             }
 
         } finally {
+            taskPool.shutdown();
+
+            try {
+                while (!taskPool.awaitTermination(1, TimeUnit.SECONDS)) {
+                    // Allow all already-claimed tasks to finish.
+                }
+            } catch (InterruptedException exception) {
+                taskPool.shutdownNow();
+                Thread.currentThread().interrupt();
+
+                throw new SQLException(
+                        "Interrupted while waiting for running tasks to finish",
+                        exception
+                );
+            }
+
             synchronized (lifecycleLock) {
                 runnerThread = null;
                 lifecycleLock.notifyAll();
             }
+        }
+
+        SQLException failure = executionFailure.get();
+
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -147,7 +263,6 @@ public class WorkerExecutionLoop {
     ) throws SQLException {
 
         synchronized (lifecycleLock) {
-
             if (stopRequested) {
                 return Optional.empty();
             }
@@ -162,23 +277,55 @@ public class WorkerExecutionLoop {
 
     private void waitForNextPoll(Duration interval) {
 
-        long millis = interval.toMillis();
-        int nanos = interval.toNanosPart() % 1_000_000;
-
         synchronized (lifecycleLock) {
-
             if (stopRequested) {
                 return;
             }
 
             try {
+                long millis = interval.toMillis();
+                int nanos = interval.toNanosPart() % 1_000_000;
+
                 lifecycleLock.wait(millis, nanos);
+
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
                 stopRequested = true;
             }
         }
     }
+
+    /**
+     * Ends an idle wait early because new work may exist. The flag keeps a
+     * signal that arrives between an empty claim and the wait from being lost.
+     */
+    public void wakeUp() {
+        synchronized (lifecycleLock) {
+            wakeRequested = true;
+            lifecycleLock.notifyAll();
+        }
+    }
+
+    private void waitForWorkOrNextPoll(Duration interval) {
+        synchronized (lifecycleLock) {
+            if (!wakeRequested) {
+                waitForNextPoll(interval);
+            }
+            wakeRequested = false;
+        }
+    }
+
+    private void waitForActiveTasks() {
+    synchronized (lifecycleLock) {
+        try {
+            lifecycleLock.wait(10);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            stopRequested = true;
+        }
+    }
+}
+
 
     private boolean isStopRequested() {
         synchronized (lifecycleLock) {

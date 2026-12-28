@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.time.Instant;
 
 public final class WorkflowCancellationMonitor {
 
@@ -70,10 +71,19 @@ public final class WorkflowCancellationMonitor {
                 }
 
                 if ("CANCELLING".equals(workflow.status())
-                        || "CANCELLED".equals(workflow.status())) {
+        || "CANCELLED".equals(workflow.status())) {
 
-                    token.cancel("Workflow cancellation requested");
-                }
+    token.cancel("Workflow cancellation requested");
+    return;
+}
+
+Instant deadlineAt = workflow.deadlineAt();
+
+if (deadlineAt != null
+        && !Instant.now().isBefore(deadlineAt)) {
+
+    token.cancel("Workflow deadline exceeded");
+}
 
             } catch (SQLException | RuntimeException exception) {
                 System.err.println(

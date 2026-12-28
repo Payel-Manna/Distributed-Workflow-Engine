@@ -54,13 +54,19 @@ class WorkerLivenessMonitorIntegrationTest {
     }
 
     @AfterEach
-    void cleanUp() throws Exception {
-       IntegrationTestCleanup.deleteFixtures(
-            connectionFactory,
-            Set.of(),
-            createdWorkerIds
-    );
+void cleanUp() throws Exception {
+    try {
+        IntegrationTestCleanup.deleteFixtures(
+                connectionFactory,
+                Set.of(),
+                createdWorkerIds
+        );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
+}
 
      @Test
 void shouldDetectUnhealthyWorkersUsingPostgres()

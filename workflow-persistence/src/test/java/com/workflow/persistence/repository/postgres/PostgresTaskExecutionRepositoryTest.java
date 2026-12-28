@@ -7,6 +7,7 @@ import com.workflow.persistence.connection.DatabaseConnectionFactory;
 import com.workflow.persistence.model.TaskExecutionData;
 import com.workflow.persistence.model.WorkflowExecutionData;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -31,6 +32,14 @@ class PostgresTaskExecutionRepositoryTest {
     private final PostgresTaskExecutionRepository taskRepository =
             new PostgresTaskExecutionRepository(connectionFactory);
 
+
+      @AfterEach
+void tearDown() {
+    if (connectionFactory != null) {
+        connectionFactory.close();
+    }
+}
+      
     @Test
     void shouldSaveFindAndUpdateTaskExecution() throws Exception {
 

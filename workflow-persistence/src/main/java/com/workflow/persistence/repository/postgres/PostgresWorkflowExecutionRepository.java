@@ -13,6 +13,8 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -21,46 +23,52 @@ public final class PostgresWorkflowExecutionRepository
         implements WorkflowExecutionRepository {
 
     private static final String INSERT_SQL = """
-            INSERT INTO workflow_executions (
-                id,
-                workflow_id,
-                status,
-                definition_json,
-                created_at,
-                started_at,
-                completed_at,
-                max_observed_concurrency,
-                version,
-                idempotency_key,
-                request_hash
-            )
-            VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?)
-            """;
+        INSERT INTO workflow_executions (
+            id,
+            workflow_id,
+            status,
+            definition_json,
+            created_at,
+            started_at,
+            completed_at,
+            deadline_at,
+            max_observed_concurrency,
+            version,
+            idempotency_key,
+            request_hash,
+            traceparent,
+            tracestate
+        )
+        VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """;
 
     private static final String INSERT_IF_ABSENT_SQL = INSERT_SQL.replace(
-            "VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?)",
-            """
-            VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (idempotency_key) DO NOTHING
-            """
-    );
+        "VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        """
+        VALUES (?, ?, ?, CAST(? AS jsonb), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        """
+);
 
     private static final String FIND_BY_ID_SQL = """
-            SELECT
-                id,
-                workflow_id,
-                status,
-                definition_json,
-                created_at,
-                started_at,
-                completed_at,
-                max_observed_concurrency,
-                version,
-                idempotency_key,
-                request_hash
-            FROM workflow_executions
-            WHERE id = ?
-            """;
+        SELECT
+            id,
+            workflow_id,
+            status,
+            definition_json,
+            created_at,
+            started_at,
+            completed_at,
+            deadline_at,
+            max_observed_concurrency,
+            version,
+            idempotency_key,
+            request_hash,
+            traceparent,
+            tracestate
+        FROM workflow_executions
+        WHERE id = ?
+        """;
 
     private static final String FIND_BY_ID_FOR_UPDATE_SQL = """
             SELECT
@@ -69,12 +77,15 @@ public final class PostgresWorkflowExecutionRepository
                 status,
                 definition_json,
                 created_at,
+                deadline_at,
                 started_at,
                 completed_at,
                 max_observed_concurrency,
                 version,
                 idempotency_key,
-                request_hash
+                request_hash,
+                traceparent,
+                tracestate
             FROM workflow_executions
             WHERE id = ?
             FOR UPDATE
@@ -87,12 +98,15 @@ public final class PostgresWorkflowExecutionRepository
                 status,
                 definition_json,
                 created_at,
+                deadline_at,
                 started_at,
                 completed_at,
                 max_observed_concurrency,
                 version,
                 idempotency_key,
-                request_hash
+                request_hash,
+                traceparent,
+                tracestate
             FROM workflow_executions
             WHERE idempotency_key = ?
             """;
@@ -109,6 +123,76 @@ public final class PostgresWorkflowExecutionRepository
               AND version = ?
             """;
 
+    private static final String FIND_EXPIRED_ACTIVE_WORKFLOWS_SQL = """
+        SELECT
+            id,
+            workflow_id,
+            status,
+            definition_json,
+            created_at,
+            started_at,
+            completed_at,
+            deadline_at,
+            max_observed_concurrency,
+            version,
+            idempotency_key,
+            request_hash,
+            traceparent,
+            tracestate
+        FROM workflow_executions
+        WHERE deadline_at IS NOT NULL
+          AND deadline_at <= ?
+          AND status IN ('CREATED', 'RUNNING', 'PAUSING', 'PAUSED')
+        ORDER BY deadline_at ASC
+        LIMIT ?
+        """;
+
+        private static final String FIND_NEXT_SCHEDULABLE_WORKFLOW_SQL = """
+    SELECT
+        workflow.id,
+        workflow.workflow_id,
+        workflow.status,
+        workflow.definition_json,
+        workflow.created_at,
+        workflow.deadline_at,
+        workflow.started_at,
+        workflow.completed_at,
+        workflow.max_observed_concurrency,
+        workflow.version,
+        workflow.idempotency_key,
+        workflow.request_hash,
+        workflow.traceparent,
+        workflow.tracestate
+    FROM workflow_executions workflow
+    WHERE workflow.status IN ('CREATED', 'RUNNING')
+      AND (
+          workflow.deadline_at IS NULL
+          OR workflow.deadline_at > ?
+      )
+      AND EXISTS (
+          SELECT 1
+          FROM task_executions task
+          WHERE task.workflow_execution_id = workflow.id
+            AND task.status = 'READY'
+            AND (
+                task.next_retry_at IS NULL
+                OR task.next_retry_at <= ?
+            )
+      )
+    ORDER BY
+        workflow.last_scheduled_at ASC NULLS FIRST,
+        workflow.created_at ASC,
+        workflow.id ASC
+    LIMIT 1
+    """;
+
+private static final String MARK_SCHEDULED_SQL = """
+    UPDATE workflow_executions
+    SET last_scheduled_at = ?
+    WHERE id = ?
+    """;
+
+
     private final DatabaseConnectionFactory connectionFactory;
 
     public PostgresWorkflowExecutionRepository(
@@ -116,6 +200,95 @@ public final class PostgresWorkflowExecutionRepository
     ) {
         this.connectionFactory = Objects.requireNonNull(connectionFactory);
     }
+
+    @Override
+public Optional<WorkflowExecutionData> findNextSchedulableWorkflow(
+        Connection connection,
+        Instant now
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(now);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_NEXT_SCHEDULABLE_WORKFLOW_SQL
+                 )) {
+
+        setTimestamp(statement, 1, now);
+        setTimestamp(statement, 2, now);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            if (!resultSet.next()) {
+                return Optional.empty();
+            }
+
+            return Optional.of(mapRow(resultSet));
+        }
+    }
+}
+
+@Override
+public void markScheduled(
+        Connection connection,
+        UUID workflowExecutionId,
+        Instant scheduledAt
+) throws SQLException {
+
+    Objects.requireNonNull(connection);
+    Objects.requireNonNull(workflowExecutionId);
+    Objects.requireNonNull(scheduledAt);
+
+    try (PreparedStatement statement =
+                 connection.prepareStatement(MARK_SCHEDULED_SQL)) {
+
+        setTimestamp(statement, 1, scheduledAt);
+        statement.setObject(2, workflowExecutionId);
+
+        if (statement.executeUpdate() != 1) {
+            throw new SQLException(
+                    "Failed to update workflow scheduling timestamp: "
+                            + workflowExecutionId
+            );
+        }
+    }
+}
+
+    
+    @Override
+public List<WorkflowExecutionData> findExpiredActiveWorkflows(
+        Instant now,
+        int limit
+) throws SQLException {
+
+    Objects.requireNonNull(now);
+
+    if (limit <= 0) {
+        throw new IllegalArgumentException(
+                "Limit must be greater than zero"
+        );
+    }
+
+    List<WorkflowExecutionData> workflows = new ArrayList<>();
+
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement =
+                 connection.prepareStatement(
+                         FIND_EXPIRED_ACTIVE_WORKFLOWS_SQL
+                 )) {
+
+        setTimestamp(statement, 1, now);
+        statement.setInt(2, limit);
+
+        try (ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                workflows.add(mapRow(resultSet));
+            }
+        }
+    }
+
+    return workflows;
+}
 
     @Override
     public boolean insertIfAbsent(
@@ -203,14 +376,17 @@ public final class PostgresWorkflowExecutionRepository
         statement.setString(4, execution.definitionJson());
 
         setTimestamp(statement, 5, execution.createdAt());
-        setTimestamp(statement, 6, execution.startedAt());
-        setTimestamp(statement, 7, execution.completedAt());
+setTimestamp(statement, 6, execution.startedAt());
+setTimestamp(statement, 7, execution.completedAt());
+setTimestamp(statement, 8, execution.deadlineAt());
 
-        statement.setInt(8, execution.maxObservedConcurrency());
-        statement.setLong(9, execution.version());
+statement.setInt(9, execution.maxObservedConcurrency());
+statement.setLong(10, execution.version());
 
-        statement.setString(10, execution.idempotencyKey());
-        statement.setString(11, execution.requestHash());
+statement.setString(11, execution.idempotencyKey());
+statement.setString(12, execution.requestHash());
+statement.setString(13, execution.traceparent());
+statement.setString(14, execution.tracestate());
     }
 
     @Override
@@ -308,23 +484,26 @@ public final class PostgresWorkflowExecutionRepository
     }
 
     private static WorkflowExecutionData mapRow(
-            ResultSet resultSet
-    ) throws SQLException {
+        ResultSet resultSet
+) throws SQLException {
 
-        return new WorkflowExecutionData(
-                resultSet.getObject("id", UUID.class),
-                resultSet.getString("workflow_id"),
-                resultSet.getString("status"),
-                resultSet.getString("definition_json"),
-                getInstant(resultSet, "created_at"),
-                getInstant(resultSet, "started_at"),
-                getInstant(resultSet, "completed_at"),
-                resultSet.getInt("max_observed_concurrency"),
-                resultSet.getLong("version"),
-                resultSet.getString("idempotency_key"),
-                resultSet.getString("request_hash")
-        );
-    }
+    return new WorkflowExecutionData(
+            resultSet.getObject("id", UUID.class),
+            resultSet.getString("workflow_id"),
+            resultSet.getString("status"),
+            resultSet.getString("definition_json"),
+            getInstant(resultSet, "created_at"),
+            getInstant(resultSet, "started_at"),
+            getInstant(resultSet, "completed_at"),
+            getInstant(resultSet, "deadline_at"), // NEW
+            resultSet.getInt("max_observed_concurrency"),
+            resultSet.getLong("version"),
+            resultSet.getString("idempotency_key"),
+            resultSet.getString("request_hash"),
+            resultSet.getString("traceparent"),
+            resultSet.getString("tracestate")
+    );
+}
 
     private static void setTimestamp(
             PreparedStatement statement,

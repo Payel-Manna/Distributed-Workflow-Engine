@@ -21,8 +21,18 @@ public final class DemoTaskHandlers {
                 "task-a",
                 DemoTaskHandlers::executeTaskA,
 
-                "task-b",
-                DemoTaskHandlers::executeTaskB
+                 "task-b",
+                DemoTaskHandlers::executeTaskB,
+
+                "slow-task",
+                context -> {
+                    System.out.println("[TASK] slow-task started");
+                    for (int i = 0; i < 60; i++) {
+                        context.throwIfCancellationRequested();
+                        Thread.sleep(1000);
+                    }
+                    return TaskResult.of(Map.of("done", true));
+                }
         );
     }
 

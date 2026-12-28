@@ -35,7 +35,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -117,15 +119,27 @@ class WorkerTaskExecutorIntegrationTest {
         );
     }
 
-    @AfterEach
-    void tearDown() throws SQLException {
 
+//         IntegrationTestCleanup.deleteFixtures(
+//                 connectionFactory,
+//                 createdWorkflowIds,
+//                 createdWorkerIds
+//         );
+//     }
+@AfterEach
+void cleanUp() throws Exception {
+    try {
         IntegrationTestCleanup.deleteFixtures(
                 connectionFactory,
                 createdWorkflowIds,
                 createdWorkerIds
         );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
+}
 
     @Test
     void shouldExecuteTaskSuccessfullyAndReleaseLease()
@@ -404,8 +418,22 @@ void shouldNotPersistOutcomeAfterWorkerLosesLease()
                 retryPolicy,
                 now
         );
+        // Give this task a non-default priority to verify retry preservation.
+try (var connection = connectionFactory.getConnection();
+     PreparedStatement statement = connection.prepareStatement("""
+             UPDATE task_executions
+             SET priority = ?
+             WHERE id = ?
+             """)) {
+
+    statement.setInt(1, 7);
+    statement.setObject(2, fixture.taskExecutionId());
+
+    assertEquals(1, statement.executeUpdate());
+}
 
         TaskClaim claim = claimTask(fixture, now, LEASE_DURATION);
+        assertEquals(7, claim.taskExecution().priority());
 
         workerTaskExecutor = createExecutor(
                 Map.of(
@@ -426,6 +454,7 @@ void shouldNotPersistOutcomeAfterWorkerLosesLease()
         );
 
         assertEquals("READY", result.status());
+        assertEquals(7, result.priority());
 
         assertEquals(
                 completionTime.plusMillis(1000),
@@ -434,6 +463,14 @@ void shouldNotPersistOutcomeAfterWorkerLosesLease()
 
         assertNull(result.startedAt());
         assertNull(result.completedAt());
+
+        TaskExecutionData persistedRetry =
+        taskRepository.findById(fixture.taskExecutionId())
+                .orElseThrow();
+
+assertEquals("READY", persistedRetry.status());
+assertEquals(7, persistedRetry.priority());
+
 
         List<TaskAttemptData> attempts =
                 attemptRepository.findByTaskExecutionId(
@@ -453,6 +490,26 @@ void shouldNotPersistOutcomeAfterWorkerLosesLease()
                         .orElseThrow();
 
         assertEquals("RELEASED", persistedLease.status());
+
+        // Claim again after the retry deadline.
+Instant retryClaimTime =
+        result.nextRetryAt().plusMillis(1);
+
+TaskClaim retryClaim = claimTask(
+        fixture,
+        retryClaimTime,
+        LEASE_DURATION
+);
+
+assertEquals(7, retryClaim.taskExecution().priority());
+assertEquals(2, retryClaim.attempt().attemptNumber());
+
+TaskExecutionData reclaimedTask =
+        taskRepository.findById(fixture.taskExecutionId())
+                .orElseThrow();
+
+assertEquals("RUNNING", reclaimedTask.status());
+assertEquals(7, reclaimedTask.priority());
     }
 
     @Test

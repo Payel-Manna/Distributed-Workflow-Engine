@@ -27,7 +27,6 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -93,15 +92,27 @@ class WorkerPollingServiceIntegrationTest {
                 new WorkerPollingService(taskClaimService);
     }
 
-    @AfterEach
-    void tearDown() throws SQLException {
 
+//         IntegrationTestCleanup.deleteFixtures(
+//                 connectionFactory,
+//                 createdWorkflowIds,
+//                 createdWorkerIds
+//         );
+//     }
+@AfterEach
+void cleanUp() throws Exception {
+    try {
         IntegrationTestCleanup.deleteFixtures(
                 connectionFactory,
                 createdWorkflowIds,
                 createdWorkerIds
         );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
+}
 
     @Test
     void shouldReturnClaimWhenReadyTaskExists()

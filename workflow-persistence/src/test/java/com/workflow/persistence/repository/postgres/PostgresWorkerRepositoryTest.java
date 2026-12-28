@@ -5,6 +5,8 @@ import com.workflow.persistence.config.DatabaseConfig;
 import com.workflow.persistence.config.DatabaseMigrator;
 import com.workflow.persistence.connection.DatabaseConnectionFactory;
 import com.workflow.persistence.model.WorkerData;
+
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -17,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class PostgresWorkerRepositoryTest {
 
     private PostgresWorkerRepository repository;
+    private DatabaseConnectionFactory connectionFactory;
 
     @BeforeEach
     void setUp() {
@@ -27,8 +30,20 @@ class PostgresWorkerRepositoryTest {
                         DatabaseConfig.fromEnvironment()
                 );
 
-        repository = new PostgresWorkerRepository(connectionFactory);
+        connectionFactory = new DatabaseConnectionFactory(
+        DatabaseConfig.fromEnvironment()
+        );
+
+       repository = new PostgresWorkerRepository(connectionFactory);
+        
     }
+
+       @AfterEach
+       void tearDown() {
+          if (connectionFactory != null) {
+              connectionFactory.close();
+         }
+        }
 
     @Test
     void shouldSaveAndFindWorker() throws Exception {

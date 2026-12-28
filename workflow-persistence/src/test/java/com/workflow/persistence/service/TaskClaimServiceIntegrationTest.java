@@ -25,6 +25,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.PreparedStatement;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -104,16 +105,29 @@ class TaskClaimServiceIntegrationTest {
         );
     }
 
-    @AfterEach
-    void tearDown() throws SQLException {
+//     @AfterEach
+//     void tearDown() throws SQLException {
 
+//         IntegrationTestCleanup.deleteFixtures(
+//                 connectionFactory,
+//                 createdWorkflowIds,
+//                 createdWorkerIds
+//         );
+//     }
+@AfterEach
+void cleanUp() throws Exception {
+    try {
         IntegrationTestCleanup.deleteFixtures(
                 connectionFactory,
                 createdWorkflowIds,
                 createdWorkerIds
         );
+    } finally {
+        if (connectionFactory != null) {
+            connectionFactory.close();
+        }
     }
-
+}
     @Test
     void shouldClaimReadyTaskAndPersistLeaseAndAttempt()
             throws SQLException {
@@ -212,6 +226,50 @@ class TaskClaimServiceIntegrationTest {
                 ).isEmpty()
         );
     }
+
+    @Test
+void shouldNotClaimReadyTaskWhenWorkflowDeadlineHasExpired()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+    Instant expiredDeadline = now.plusSeconds(5);
+    Instant claimTime = now.plusSeconds(10);
+
+    Fixture fixture = createFixture(
+            "READY",
+            null,
+            now,
+            expiredDeadline
+    );
+
+    Optional<TaskClaim> result =
+            taskClaimService.claimNextReadyTask(
+                    fixture.workerId(),
+                    claimTime,
+                    LEASE_DURATION
+            );
+
+    assertTrue(result.isEmpty());
+
+    TaskExecutionData persistedTask =
+            taskExecutionRepository.findById(
+                    fixture.taskExecutionId()
+            ).orElseThrow();
+
+    assertEquals("READY", persistedTask.status());
+
+    assertTrue(
+            taskAttemptRepository.findByTaskExecutionId(
+                    fixture.taskExecutionId()
+            ).isEmpty()
+    );
+
+    assertTrue(
+            workerLeaseService.findActiveByTaskExecutionId(
+                    fixture.taskExecutionId()
+            ).isEmpty()
+    );
+}
 
     @Test
     void shouldNotClaimTaskBeforeRetryDeadline()
@@ -573,6 +631,287 @@ void shouldTrackMaximumConcurrencyForSimultaneousClaims()
         executor.shutdownNow();
     }
 }
+
+@Test
+void shouldClaimHigherPriorityTaskBeforeOlderLowerPriorityTask()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    // The oldest task has the lowest priority.
+    setPriorityAndCreatedAt(
+            fixture.taskExecutionId(),
+            -5,
+            now.minusSeconds(30)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "priority-medium",
+            5,
+            now.minusSeconds(20)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "priority-high",
+            10,
+            now.minusSeconds(10)
+    );
+
+    Optional<TaskClaim> result =
+            taskClaimService.claimNextReadyTask(
+                    fixture.workerId(),
+                    now,
+                    LEASE_DURATION
+            );
+
+    assertTrue(result.isPresent());
+
+    assertEquals(
+            "priority-high",
+            result.get().taskExecution().taskId()
+    );
+}
+@Test
+void shouldClaimEqualPriorityTasksInFifoOrder()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    setPriorityAndCreatedAt(
+            fixture.taskExecutionId(),
+            5,
+            now.minusSeconds(30)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "fifo-second",
+            5,
+            now.minusSeconds(20)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "fifo-third",
+            5,
+            now.minusSeconds(10)
+    );
+
+    String firstTaskId = taskExecutionRepository
+        .findById(fixture.taskExecutionId())
+        .orElseThrow()
+        .taskId();
+
+String[] expectedOrder = {
+        firstTaskId,
+        "fifo-second",
+        "fifo-third"
+};
+
+    for (String expectedTaskId : expectedOrder) {
+
+        Optional<TaskClaim> result =
+                taskClaimService.claimNextReadyTask(
+                        fixture.workerId(),
+                        now,
+                        LEASE_DURATION
+                );
+
+        assertTrue(result.isPresent());
+
+        assertEquals(
+                expectedTaskId,
+                result.get().taskExecution().taskId()
+        );
+    }
+}
+
+@Test
+void shouldOrderNegativePrioritiesFromHighestToLowest()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture fixture = createFixture("READY", null, now);
+
+    setPriorityAndCreatedAt(
+            fixture.taskExecutionId(),
+            -20,
+            now.minusSeconds(30)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "negative-priority-one",
+            -1,
+            now.minusSeconds(20)
+    );
+
+    createPriorityTask(
+            fixture.workflowExecutionId(),
+            "negative-priority-five",
+            -5,
+            now.minusSeconds(10)
+    );
+
+    String[] expectedOrder = {
+            "negative-priority-one",
+            "negative-priority-five",
+            taskExecutionRepository
+                    .findById(fixture.taskExecutionId())
+                    .orElseThrow()
+                    .taskId()
+    };
+
+    for (String expectedTaskId : expectedOrder) {
+
+        Optional<TaskClaim> result =
+                taskClaimService.claimNextReadyTask(
+                        fixture.workerId(),
+                        now,
+                        LEASE_DURATION
+                );
+
+        assertTrue(result.isPresent());
+
+        assertEquals(
+                expectedTaskId,
+                result.get().taskExecution().taskId()
+        );
+    }
+}
+
+private UUID createPriorityTask(
+        UUID workflowExecutionId,
+        String taskId,
+        int priority,
+        Instant createdAt
+) throws SQLException {
+
+    UUID taskExecutionId = UUID.randomUUID();
+
+    TaskExecutionData task = new TaskExecutionData(
+            taskExecutionId,
+            workflowExecutionId,
+            taskId,
+            "READY",
+            null,
+            null,
+            null,
+            "{}",
+            null,
+            0,
+            null,
+            priority
+    );
+
+    taskExecutionRepository.save(task);
+
+    setPriorityAndCreatedAt(
+            taskExecutionId,
+            priority,
+            createdAt
+    );
+
+    return taskExecutionId;
+}
+
+
+@Test
+void shouldRotateAcrossThreeWorkflowsBeforeReturningToFirst()
+        throws SQLException {
+
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+    Fixture first = createFixture("READY", null, now);
+    Fixture second = createFixture("READY", null, now);
+    Fixture third = createFixture("READY", null, now);
+
+    // Each workflow has two READY tasks.
+    createTaskForWorkflow(
+            first.workflowExecutionId(), "first-extra", "READY");
+    createTaskForWorkflow(
+            second.workflowExecutionId(), "second-extra", "READY");
+    createTaskForWorkflow(
+            third.workflowExecutionId(), "third-extra", "READY");
+
+    UUID workerId = first.workerId();
+
+    TaskClaim claim1 = taskClaimService.claimNextReadyTask(
+            workerId, now, LEASE_DURATION).orElseThrow();
+
+    TaskClaim claim2 = taskClaimService.claimNextReadyTask(
+            workerId, now.plus(1, ChronoUnit.MICROS),
+            LEASE_DURATION).orElseThrow();
+
+    TaskClaim claim3 = taskClaimService.claimNextReadyTask(
+            workerId, now.plus(2, ChronoUnit.MICROS),
+            LEASE_DURATION).orElseThrow();
+
+    TaskClaim claim4 = taskClaimService.claimNextReadyTask(
+            workerId, now.plus(3, ChronoUnit.MICROS),
+            LEASE_DURATION).orElseThrow();
+
+    UUID workflow1 =
+            claim1.taskExecution().workflowExecutionId();
+    UUID workflow2 =
+            claim2.taskExecution().workflowExecutionId();
+    UUID workflow3 =
+            claim3.taskExecution().workflowExecutionId();
+    UUID workflow4 =
+            claim4.taskExecution().workflowExecutionId();
+
+    assertNotEquals(workflow1, workflow2);
+    assertNotEquals(workflow2, workflow3);
+    assertNotEquals(workflow1, workflow3);
+
+    assertEquals(
+            workflow1,
+            workflow4,
+            "The first workflow should receive another turn "
+                    + "after all three workflows have been served"
+    );
+}
+
+
+private void setPriorityAndCreatedAt(
+        UUID taskExecutionId,
+        int priority,
+        Instant createdAt
+) throws SQLException {
+
+    String sql = """
+            UPDATE task_executions
+            SET priority = ?,
+                created_at = ?
+            WHERE id = ?
+            """;
+
+    try (Connection connection = connectionFactory.getConnection();
+         PreparedStatement statement =
+                 connection.prepareStatement(sql)) {
+
+        statement.setInt(1, priority);
+        statement.setTimestamp(
+                2,
+                java.sql.Timestamp.from(createdAt)
+        );
+        statement.setObject(3, taskExecutionId);
+
+        assertEquals(
+                1,
+                statement.executeUpdate(),
+                "Expected exactly one task to be updated"
+        );
+    }
+}
+
 private UUID createTaskForWorkflow(
         UUID workflowExecutionId,
         String taskId,
@@ -600,10 +939,26 @@ private UUID createTaskForWorkflow(
     return taskExecutionId;
 }
 
+
+       private Fixture createFixture(
+        String taskStatus,
+        Instant nextRetryAt,
+        Instant now
+) throws SQLException {
+
+    return createFixture(
+            taskStatus,
+            nextRetryAt,
+            now,
+            null
+    );
+}
+
     private Fixture createFixture(
             String taskStatus,
             Instant nextRetryAt,
-            Instant now
+            Instant now,
+            Instant deadlineAt
     ) throws SQLException {
 
         UUID workflowExecutionId = UUID.randomUUID();
@@ -612,17 +967,20 @@ private UUID createTaskForWorkflow(
         createdWorkflowIds.add(workflowExecutionId);
 
         WorkflowExecutionData workflow =
-                new WorkflowExecutionData(
-                        workflowExecutionId,
-                        "claim-test-workflow-" + UUID.randomUUID(),
-                        "RUNNING",
-                        "{}",
-                        now,
-                        now,
-                        null,
-                        0,
-                        0
-                );
+        new WorkflowExecutionData(
+                workflowExecutionId,
+                "claim-test-workflow-" + UUID.randomUUID(),
+                "RUNNING",
+                "{}",
+                now,
+                now,
+                null,
+                deadlineAt,
+                0,
+                0,
+                null,
+                null
+        );
 
         new PostgresWorkflowExecutionRepository(connectionFactory)
                 .save(workflow);

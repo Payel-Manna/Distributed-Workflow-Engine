@@ -111,7 +111,8 @@ public final class WorkflowCancellationService {
                                     task.outputJson(),
                                     CANCELLATION_MESSAGE,
                                     task.version() + 1,
-                                    null
+                                    null,
+                                    task.priority()
                             );
 
                     boolean updated = taskRepository.update(

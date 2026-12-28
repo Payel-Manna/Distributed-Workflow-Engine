@@ -1,6 +1,7 @@
 package com.workflow.persistence.application;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.workflow.messaging.RabbitTaskReadyConsumer;
 import com.workflow.observability.PrometheusMetricsServer;
 import com.workflow.observability.WorkflowMetrics;
 import com.workflow.persistence.config.DatabaseConfig;
@@ -32,6 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import com.workflow.observability.WorkflowTracing;
 
 public final class WorkflowWorkerApplication {
 
@@ -64,7 +66,8 @@ public final class WorkflowWorkerApplication {
                 new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
 
         WorkflowMetrics metrics = new WorkflowMetrics(registry);
-
+        
+        WorkflowTracing tracing =WorkflowTracing.create("workflow-worker");
         // 4. Initialize PostgreSQL repositories.
         PostgresWorkflowExecutionRepository workflowRepository =
                 new PostgresWorkflowExecutionRepository(connectionFactory);
@@ -127,7 +130,8 @@ public final class WorkflowWorkerApplication {
                         serializer,
                         objectMapper,
                         handlers,
-                        metrics
+                        metrics,
+                        tracing
                 );
 
         WorkerExecutionLoop executionLoop =
@@ -167,6 +171,9 @@ public final class WorkflowWorkerApplication {
                 "WORKFLOW_METRICS_PORT",
                 9464
         );
+        int maxConcurrency = Math.toIntExact(
+        envLong("WORKFLOW_MAX_CONCURRENCY", 1)
+  );
 
         WorkerRegistryService workerRegistry =
                 new WorkerRegistryService(
@@ -181,7 +188,8 @@ public final class WorkflowWorkerApplication {
                         workerName,
                         hostname,
                         heartbeatInterval,
-                        metrics
+                        metrics,
+                        maxConcurrency
                 );
 
         // 9. Start the ready-queue metrics refresher.
@@ -200,6 +208,13 @@ public final class WorkflowWorkerApplication {
                         metricsPort
                 );
 
+        // Optional: without WORKFLOW_RABBITMQ_URI the worker only polls.
+        String rabbitUri = env("WORKFLOW_RABBITMQ_URI", "");
+
+        RabbitTaskReadyConsumer consumer = rabbitUri.isEmpty()
+                ? null
+                : new RabbitTaskReadyConsumer(rabbitUri, executionLoop::wakeUp);
+
         AtomicBoolean closed = new AtomicBoolean(false);
 
         Runnable cleanup = () -> {
@@ -209,8 +224,12 @@ public final class WorkflowWorkerApplication {
 
             System.out.println("Closing worker application resources...");
 
+            if (consumer != null) {
+                consumer.close();
+            }
             queueRefresher.close();
             metricsServer.close();
+            tracing.close();
             registry.close();
         };
 
@@ -265,6 +284,10 @@ public final class WorkflowWorkerApplication {
 
             metricsServer.start();
 
+            if (consumer != null) {
+                consumer.start();
+            }
+
             System.out.println();
             System.out.println("======================================");
             System.out.println(" Workflow Worker Application Started");
@@ -274,6 +297,7 @@ public final class WorkflowWorkerApplication {
             System.out.println("Metrics: http://localhost:" + metricsPort + "/metrics");
             System.out.println("Lease duration: " + leaseDuration);
             System.out.println("Heartbeat interval: " + heartbeatInterval);
+            System.out.println("Maximum task concurrency: " + maxConcurrency);
             System.out.println("Registered handlers: " + handlers.keySet());
             System.out.println("======================================");
             System.out.println();

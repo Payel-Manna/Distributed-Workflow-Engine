@@ -1,4 +1,3 @@
-
 package com.workflow.persistence.model;
 
 import java.time.Instant;
@@ -13,10 +12,13 @@ public record WorkflowExecutionData(
         Instant createdAt,
         Instant startedAt,
         Instant completedAt,
+        Instant deadlineAt,
         int maxObservedConcurrency,
         long version,
         String idempotencyKey,
-        String requestHash
+        String requestHash,
+        String traceparent,
+        String tracestate
 ) {
     public WorkflowExecutionData {
         Objects.requireNonNull(id, "Execution ID cannot be null");
@@ -56,11 +58,68 @@ public record WorkflowExecutionData(
                 );
             }
         }
+
+        if (deadlineAt != null && deadlineAt.isBefore(createdAt)) {
+            throw new IllegalArgumentException(
+                    "Workflow deadline cannot be before creation time"
+            );
+        }
+
+        if (traceparent != null && traceparent.length() > 128) {
+            throw new IllegalArgumentException("Invalid traceparent length");
+        }
+
+        if (tracestate != null && tracestate.length() > 512) {
+            throw new IllegalArgumentException("Invalid tracestate length");
+        }
     }
 
-    /**
-     * Backward-compatible constructor for existing workflow code.
-     */
+    // Previous canonical constructor: deadline + idempotency.
+    public WorkflowExecutionData(
+            UUID id,
+            String workflowId,
+            String status,
+            String definitionJson,
+            Instant createdAt,
+            Instant startedAt,
+            Instant completedAt,
+            Instant deadlineAt,
+            int maxObservedConcurrency,
+            long version,
+            String idempotencyKey,
+            String requestHash
+    ) {
+        this(
+                id, workflowId, status, definitionJson,
+                createdAt, startedAt, completedAt, deadlineAt,
+                maxObservedConcurrency, version,
+                idempotencyKey, requestHash, null, null
+        );
+    }
+
+    // Previous constructor without deadline.
+    public WorkflowExecutionData(
+            UUID id,
+            String workflowId,
+            String status,
+            String definitionJson,
+            Instant createdAt,
+            Instant startedAt,
+            Instant completedAt,
+            int maxObservedConcurrency,
+            long version,
+            String idempotencyKey,
+            String requestHash
+    ) {
+        this(
+                id, workflowId, status, definitionJson,
+                createdAt, startedAt, completedAt, null,
+                maxObservedConcurrency, version,
+                idempotencyKey, requestHash, null, null
+        );
+    }
+
+    // Previous constructor without idempotency.
     public WorkflowExecutionData(
             UUID id,
             String workflowId,
@@ -73,17 +132,10 @@ public record WorkflowExecutionData(
             long version
     ) {
         this(
-                id,
-                workflowId,
-                status,
-                definitionJson,
-                createdAt,
-                startedAt,
-                completedAt,
-                maxObservedConcurrency,
-                version,
-                null,
-                null
+                id, workflowId, status, definitionJson,
+                createdAt, startedAt, completedAt, null,
+                maxObservedConcurrency, version,
+                null, null, null, null
         );
     }
 }
